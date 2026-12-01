@@ -232,29 +232,29 @@ class _WorkshopExportPageState extends State<_WorkshopExportPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    backgroundColor: const Color(0xff11151d),
+    backgroundColor: v370UiColor(context, const Color(0xff11151d)),
     appBar: OrdenSocHeader(
-      title: const Text('Exportar a Google Sheets'),
+      title: const V370Text('Exportar a Google Sheets'),
       headerActions: const [],
       showSectionMenu: false,
     ),
     body: ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        const Text('Una planilla nueva · 4 pestañas'),
+        const V370Text('Una planilla nueva · 4 pestañas'),
         for (final title in const [
           'Resumen de trabajos',
           'Clientes',
           'Órdenes',
           'Presupuestos',
         ])
-          Card(child: ListTile(title: Text(title))),
+          Card(child: ListTile(title: V370Text(title))),
         FilledButton(
           onPressed: _busy ? null : _save,
-          child: const Text('Crear planilla'),
+          child: const V370Text('Crear planilla'),
         ),
         if (_busy) const LinearProgressIndicator(),
-        if (_message case final String message) Text(message),
+        if (_message case final String message) V370Text(message),
       ],
     ),
   );

@@ -68,3 +68,15 @@ android/key.properties
 # v370 - Archivos locales y respaldos
 *.bak
 .vscode/
+
+# v370 - Limpieza MVP1
+/backups/
+/respaldos/
+/REVISAR ANTES DE BORRAR/
+/v370_fuentes_revision.zip
+*.bak2
+*.bak_temporal
+*.db-*
+/android/.gradle/
+/android/build/
+/android/app/build/

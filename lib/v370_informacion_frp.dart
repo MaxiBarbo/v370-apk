@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'v370_icon_colors.dart';
+import 'v370_localization.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
 
 import 'orden_soc.dart';
+import 'velo_azul.dart' show v370UiColor;
 import 'v370_binario_samsung.dart';
 import 'v370_busqueda_compilacion.dart';
 import 'workshop_sample.dart'
@@ -20,14 +23,15 @@ class InformacionFrpExtra extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return ListTile(
-      leading: Icon(
+      leading: V370Icon(
         Icons.phonelink_lock_outlined,
         color: Theme.of(context).colorScheme.primary,
       ),
-      title: const Text('Información FRP'),
-      subtitle: const Text('Identificación de software y binario'),
-      trailing: const Icon(Icons.chevron_right),
+      title: const V370Text('Información FRP'),
+      subtitle: const V370Text('Identificación de software y binario'),
+      trailing: const V370Icon(Icons.chevron_right),
       onTap: () => Navigator.of(context).push<void>(
         MaterialPageRoute<void>(builder: (_) => const InformacionFrpPage()),
       ),
@@ -124,7 +128,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
 
       if (lineas.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo leer texto en la foto.')),
+          const SnackBar(content: V370Text('No se pudo leer texto en la foto.')),
         );
         return;
       }
@@ -140,16 +144,16 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
       final elegida = await showDialog<String>(
         context: context,
         builder: (dialogo) => SimpleDialog(
-          title: const Text('Elegí el número de compilación'),
+          title: const V370Text('Elegí el número de compilación'),
           children: [
             for (final linea in opciones)
               SimpleDialogOption(
                 onPressed: () => Navigator.of(dialogo).pop(linea),
-                child: Text(linea),
+                child: V370Text(linea),
               ),
             SimpleDialogOption(
               onPressed: () => Navigator.of(dialogo).pop(),
-              child: const Text('Cancelar'),
+              child: const V370Text('Cancelar'),
             ),
           ],
         ),
@@ -164,7 +168,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo leer con la cámara.')),
+        const SnackBar(content: V370Text('No se pudo leer con la cámara.')),
       );
     } finally {
       if (mounted) setState(() => _leyendoCamara = false);
@@ -233,14 +237,14 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
       if (mounted && saved) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Teléfono e información FRP guardados.'),
+            content: V370Text('Teléfono e información FRP guardados.'),
           ),
         );
       }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo abrir el alta del equipo.')),
+          const SnackBar(content: V370Text('No se pudo abrir el alta del equipo.')),
         );
       }
     } finally {
@@ -277,15 +281,15 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
               return texto.toLowerCase().contains(busqueda);
             }).toList();
             return AlertDialog(
-              title: const Text('Elegí el equipo'),
+              title: const V370Text('Elegí el equipo'),
               content: SizedBox(
                 width: 360,
                 height: 280,
                 child: Column(
                   children: [
                     TextField(
-                      decoration: const InputDecoration(
-                        labelText: 'Buscar por cliente o modelo',
+                      decoration:  InputDecoration(
+                        labelText: v370UiNullable('Buscar por cliente o modelo'),
                       ),
                       onChanged: (texto) => refrescar(
                         () => busqueda = texto.trim().toLowerCase(),
@@ -295,7 +299,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                     Expanded(
                       child: visibles.isEmpty
                           ? const Center(
-                              child: Text('Sin equipos para mostrar.'),
+                              child: V370Text('Sin equipos para mostrar.'),
                             )
                           : ListView.builder(
                               itemCount: visibles.length,
@@ -303,7 +307,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                                 final fila = visibles[indice];
                                 return ListTile(
                                   title: Text(fila['model'] as String),
-                                  subtitle: Text(
+                                  subtitle: V370Text(
                                     '${fila['customer']} · Equipo #${fila['id']}',
                                   ),
                                   onTap: () => Navigator.of(dialogo).pop(fila),
@@ -317,7 +321,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
               actions: [
                 TextButton(
                   onPressed: () => Navigator.of(dialogo).pop(),
-                  child: const Text('Cancelar'),
+                  child: const V370Text('Cancelar'),
                 ),
               ],
             );
@@ -345,28 +349,28 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
             final anterior = seleccionada?['frp_method'] as String?;
             return AlertDialog(
               scrollable: true,
-              title: const Text('Guardar información FRP'),
+              title: const V370Text('Guardar información FRP'),
               content: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
+                  V370Text(
                     '${equipo['customer']} · ${equipo['model']} · Equipo #${equipo['id']}\n'
                     'Compilación: ${ficha['build_number']}',
                   ),
                   if (equipo['has_frp'] == 1)
-                    const Text('Se reemplazará la ficha anterior del equipo.'),
+                    const V370Text('Se reemplazará la ficha anterior del equipo.'),
                   if (ordenes.isNotEmpty) ...[
                     DropdownButtonFormField<String>(
                       initialValue: destino,
                       isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Aplicar método en',
+                      decoration:  InputDecoration(
+                        labelText: v370UiNullable('Aplicar método en'),
                       ),
                       items: [
                         const DropdownMenuItem(
                           value: '',
-                          child: Text('Solo el equipo'),
+                          child: V370Text('Solo el equipo'),
                         ),
                         for (final orden in ordenes)
                           DropdownMenuItem(
@@ -381,22 +385,22 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                           refrescar(() => destino = valor ?? ''),
                     ),
                     if (anterior != null && anterior != metodo)
-                      Text(
+                      V370Text(
                         'Al guardar, «$anterior» se reemplazará por «$metodo» en $destino.',
                       )
                     else if (destino.isNotEmpty)
-                      Text('Se guardará «$metodo» en $destino.'),
+                      V370Text('Se guardará «$metodo» en $destino.'),
                   ],
                 ],
               ),
               actions: [
                 TextButton(
                   onPressed: () => Navigator.of(dialogo).pop(false),
-                  child: const Text('Cancelar'),
+                  child: const V370Text('Cancelar'),
                 ),
                 FilledButton(
                   onPressed: () => Navigator.of(dialogo).pop(true),
-                  child: const Text('Guardar'),
+                  child: const V370Text('Guardar'),
                 ),
               ],
             );
@@ -412,7 +416,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
+          content: V370Text(
             orden == null
                 ? 'Información FRP guardada en el equipo.'
                 : 'Ficha guardada. Método FRP actualizado en $destino.',
@@ -422,7 +426,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo guardar la información FRP.')),
+        const SnackBar(content: V370Text('No se pudo guardar la información FRP.')),
       );
     } finally {
       if (mounted) setState(() => _vinculando = false);
@@ -435,6 +439,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final revision = _revision;
     final marca = _marca.text.trim().toUpperCase();
     final modelo = _normalizarModelo(_modelo.text);
@@ -456,27 +461,27 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(etiqueta, style: tema.textTheme.labelMedium),
+          V370Text(etiqueta, style: tema.textTheme.labelMedium),
           const SizedBox(height: 2),
-          Text(
+          V370Text(
             texto == null || texto.isEmpty ? 'Sin verificar' : texto,
             style: tema.textTheme.bodyMedium,
           ),
-          if (detalle != null) Text(detalle, style: tema.textTheme.bodySmall),
+          if (detalle != null) V370Text(detalle, style: tema.textTheme.bodySmall),
         ],
       );
     }
 
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
-        title: const Text('Información FRP'),
+        title: const V370Text('Información FRP'),
         showSectionMenu: false,
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 4),
             child: IconButton(
-              tooltip: 'Agregar teléfono',
+              tooltip: v370UiNullable('Agregar teléfono'),
               onPressed: !_hayCompilacion || _vinculando
                   ? null
                   : _agregarTelefono,
@@ -484,11 +489,11 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
               icon: const Stack(
                 clipBehavior: Clip.none,
                 children: [
-                  Icon(Icons.smartphone),
+                  V370Icon(Icons.smartphone),
                   Positioned(
                     top: -3,
                     right: -5,
-                    child: Icon(Icons.add, size: 12),
+                    child: V370Icon(Icons.add, size: 12),
                   ),
                 ],
               ),
@@ -506,15 +511,15 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                 TextField(
                   controller: _compilacion,
                   decoration: InputDecoration(
-                    labelText: 'Número de compilación',
+                    labelText: v370UiNullable('Número de compilación'),
                     suffixIcon: IconButton(
-                      tooltip: 'Leer número de compilación con la cámara',
+                      tooltip: v370UiNullable('Leer número de compilación con la cámara'),
                       onPressed: _leyendoCamara ? null : _leerConCamara,
-                      icon: const Icon(Icons.photo_camera_outlined),
+                      icon: const V370Icon(Icons.photo_camera_outlined),
                     ),
                     isDense: true,
                     hintText: 'Ej. A226BXXSADXH2',
-                    prefixIcon: const Icon(Icons.tag),
+                    prefixIcon: const V370Icon(Icons.tag),
                     border: const OutlineInputBorder(),
                   ),
                   autocorrect: false,
@@ -523,7 +528,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                   onChanged: _leerCompilacion,
                 ),
                 const SizedBox(height: 8),
-                Text(
+                V370Text(
                   'Pegalo desde Ajustes → Información de software. '
                   'Es el único dato necesario para intentar la lectura.',
                   style: tema.textTheme.bodySmall,
@@ -532,11 +537,11 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                     revision == null &&
                     _datosCompilacion.marca == null) ...[
                   const SizedBox(height: 8),
-                  const Text('Compilación sin datos verificados.'),
+                  const V370Text('Compilación sin datos verificados.'),
                 ],
                 if (hayDiferencia) ...[
                   const SizedBox(height: 8),
-                  Text(
+                  V370Text(
                     'La compilación indica Samsung ${revision.variante}. '
                     'Revisá la marca y el modelo ingresados.',
                     style: TextStyle(color: tema.colorScheme.error),
@@ -545,17 +550,17 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                 const SizedBox(height: 12),
                 Card(
                   margin: EdgeInsets.zero,
-                  color: const Color(0xff22272f),
+                  color: v370UiColor(context, const Color(0xff22272f)),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12),
-                    side: const BorderSide(color: Color(0xff454b55)),
+                    side: BorderSide(color: v370UiColor(context, const Color(0xff454b55))),
                   ),
                   child: Padding(
                     padding: const EdgeInsets.all(12),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Text(
+                        V370Text(
                           'Datos del equipo',
                           style: tema.textTheme.titleMedium,
                         ),
@@ -600,7 +605,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                         const Divider(),
                         Row(
                           children: [
-                            Icon(
+                            V370Icon(
                               Icons.memory,
                               size: 18,
                               color: tema.colorScheme.primary,
@@ -617,14 +622,14 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                 DropdownButtonFormField<String>(
                   initialValue: _metodoFrp,
                   isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Método FRP',
+                  decoration:  InputDecoration(
+                    labelText: v370UiNullable('Método FRP'),
                     border: OutlineInputBorder(),
                   ),
-                  hint: const Text('Seleccioná un método'),
+                  hint: const V370Text('Seleccioná un método'),
                   items: [
                     for (final metodo in frpMethods)
-                      DropdownMenuItem(value: metodo, child: Text(metodo)),
+                      DropdownMenuItem(value: metodo, child: V370Text(metodo)),
                   ],
                   onChanged: (metodo) => setState(() => _metodoFrp = metodo),
                 ),
@@ -633,8 +638,8 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                   onPressed: !_hayCompilacion || _vinculando
                       ? null
                       : _vincularEquipo,
-                  icon: const Icon(Icons.link),
-                  label: const Text('Vincular a un equipo'),
+                  icon: const V370Icon(Icons.link),
+                  label: const V370Text('Vincular a un equipo'),
                 ),
                 TextButton(
                   onPressed: _vinculando
@@ -644,7 +649,7 @@ class _InformacionFrpPageState extends State<InformacionFrpPage> {
                             builder: (_) => const FrpPendingDevicesPage(),
                           ),
                         ),
-                  child: const Text('Equipos sin cliente'),
+                  child: const V370Text('Equipos sin cliente'),
                 ),
                 const SizedBox(height: 8),
                 Align(
@@ -687,6 +692,7 @@ class _StickerFrp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Semantics(
       label: 'Ampliar: $titulo',
       button: true,
@@ -700,7 +706,7 @@ class _StickerFrp extends StatelessWidget {
             onTap: () => showDialog<void>(
               context: context,
               builder: (dialogContext) => AlertDialog(
-                title: Text(titulo),
+                title: V370Text(titulo),
                 scrollable: true,
                 content: ColoredBox(
                   color: Colors.black,
@@ -712,7 +718,7 @@ class _StickerFrp extends StatelessWidget {
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.of(dialogContext).pop(),
-                    child: const Text('Cerrar'),
+                    child: const V370Text('Cerrar'),
                   ),
                 ],
               ),

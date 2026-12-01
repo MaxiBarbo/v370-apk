@@ -61,6 +61,10 @@ El emulador en ejecución suele aparecer como `emulator-5554    device`. **Pixel
 flutter run -d emulator-5554
 ```
 
+```bash
+flutter run --flavor normal -d emulator-5554
+```
+
 Si el ID es diferente, tomarlo de `flutter devices` y cambiarlo en el comando. El emulador debe estar iniciado y listo.
 
 ### Actualizar conexión con Samsung S22

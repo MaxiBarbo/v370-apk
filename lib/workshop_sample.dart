@@ -1,9 +1,20 @@
-import 'dart:async' show Timer;
+import 'v370_notification_preferences.dart';
+import 'v370_reminder_coordinator.dart';
+import 'v370_reminder_sync.dart';
+
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+import 'dart:async' show Timer, unawaited;
 import 'dart:typed_data';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:archive/archive.dart' show Archive, ArchiveFile, ZipEncoder;
 import 'package:flutter/material.dart';
+
+import 'v370_icon_colors.dart';
+import 'v370_localization.dart';
+
 import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, MethodChannel;
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
@@ -11,17 +22,28 @@ import 'package:pdf/pdf.dart' show PdfColor;
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'v370_customer_uid.dart';
+import 'v370_order_code.dart';
+import 'v370_order_label.dart';
+import 'v370_order_qr.dart';
 import 'orden_soc.dart';
+import 'velo_azul.dart' show v370UiColor;
 
 part 'workshop_finance.dart';
 part 'workshop_frp.dart';
 part 'workshop_inicio.dart';
 part 'workshop_backup.dart';
 part 'workshop_export.dart';
+part 'workshop_tracking.dart';
+part 'workshop_planning.dart';
+part 'workshop_inventory.dart';
+part 'workshop_order_parts.dart';
+part 'workshop_order_label.dart';
+part 'workshop_order_qr.dart';
 
 String _normalizarEstadoOrden(String estado) {
   switch (estado) {
@@ -33,6 +55,29 @@ String _normalizarEstadoOrden(String estado) {
       return estado;
   }
 }
+
+// Paleta unica para los siete estados. Se conserva el valor interno de SQLite.
+Color _v370OrderStatusColor(String status) =>
+    switch (_normalizarEstadoOrden(status)) {
+      'Pendiente' => const Color(0xFFFF6675),
+      'Diagnóstico' => const Color(0xFFC69AFF),
+      'Presupuestado' => const Color(0xFFFFD166),
+      'Reparación' => const Color(0xFF57D7F5),
+      'Entregar' => const Color(0xFF6BE6A0),
+      'Retirado' => const Color(0xFF729BFF),
+      _ => const Color(0xFFC1CBD8),
+    };
+
+IconData _v370TimeStatusIcon(String status) =>
+    switch (_normalizarEstadoOrden(status)) {
+      'Pendiente' => Icons.schedule_outlined,
+      'Diagnóstico' => Icons.search,
+      'Presupuestado' => Icons.receipt_long_outlined,
+      'Reparación' => Icons.build_outlined,
+      'Entregar' => Icons.inventory_2_outlined,
+      'Retirado' => Icons.check_circle_outline,
+      _ => Icons.cancel_outlined,
+    };
 
 Future<void> _addFollowUpNotes(Database db) async {
   await db.execute('ALTER TABLE work_orders ADD COLUMN follow_up_notes TEXT');
@@ -51,11 +96,19 @@ Future<void> _addContactDetails(Database db) async {
   }
 }
 
-Future<Database> _openWorkshop() async {
+@visibleForTesting
+Future<Database> openWorkshopForTesting({required String databasePath}) =>
+    _openWorkshop(databasePath: databasePath);
+
+Future<Database> openWorkshopAuditDatabase() async {
   final directory = await getDatabasesPath();
+  return _openWorkshop(databasePath: '$directory/v370_aud002_test.db');
+}
+
+Future<Database> _openWorkshop({String? databasePath}) async {
   return openDatabase(
-    '$directory/v370_workshop.db',
-    version: 24,
+    databasePath ?? '${await getDatabasesPath()}/v370_workshop.db',
+    version: 33,
     onUpgrade: (db, oldVersion, newVersion) async {
       if (oldVersion < 19) {
         await _createDeviceFrp(db);
@@ -84,9 +137,7 @@ Future<Database> _openWorkshop() async {
       if (oldVersion < 21) await _addFrpWorkflow(db);
       if (oldVersion < 22) await _addBackupIds(db);
       if (oldVersion < 24) {
-        await db.execute(
-          'ALTER TABLE customers ADD COLUMN sync_uid TEXT',
-        );
+        await db.execute('ALTER TABLE customers ADD COLUMN sync_uid TEXT');
         await db.execute(
           'CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_sync_uid ON customers(sync_uid)',
         );
@@ -96,6 +147,15 @@ Future<Database> _openWorkshop() async {
           'ALTER TABLE work_orders ADD COLUMN work_performed TEXT',
         );
       }
+      if (oldVersion < 25) await _addOrderTracking(db);
+      if (oldVersion < 26) await _addPlanning(db);
+      if (oldVersion < 27) await _addCancellationHistory(db);
+      if (oldVersion < 28) await _addInventoryFields(db);
+      if (oldVersion < 29) await _addOrderParts(db);
+      if (oldVersion < 30) await _addBudgetPartLink(db);
+      if (oldVersion < 31) await _removeLegacyZeroPartConcepts(db);
+      if (oldVersion < 32) await _addPickupMinutes(db);
+      if (oldVersion < 33) await _migrateOrderCodes(db);
     },
     onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
     onCreate: (db, version) async {
@@ -127,30 +187,21 @@ Future<Database> _openWorkshop() async {
       await _addFrpWorkflow(db);
       await _addCustomerNotice(db);
       await _addPickupDate(db);
+      await _addPickupMinutes(db);
       await _addCustomerPhone(db);
       await _createOrderSequence(db);
-      await db.insert('customers', {'id': 1, 'name': 'Lucía Torres'});
-      await db.insert('devices', {
-        'id': 1,
-        'customer_id': 1,
-        'model': 'Samsung Galaxy S22',
-      });
-      await db.insert('work_orders', {
-        'id': 1,
-        'device_id': 1,
-        'code': 'V370-001',
-        'issue': 'El equipo no carga.',
-        'status': 'Diagnóstico',
-      });
       await _createBudgets(db);
       await _addBudgetQuantity(db);
       await _addDeviceFields(db);
       await _addReceptionFields(db);
       await _createCatalog(db);
+      await _addInventoryFields(db);
       await _createStockMovements(db);
+      await _addOrderParts(db);
       await _createOrderPhotos(db);
       await _addCustomerEmail(db);
       await _addOrderFinance(db);
+      await _addBudgetPartLink(db);
       await _addPaidOrders(db);
       await _addContactDetails(db);
       await _addFollowUpNotes(db);
@@ -158,6 +209,9 @@ Future<Database> _openWorkshop() async {
       await db.execute(
         'ALTER TABLE work_orders ADD COLUMN work_performed TEXT',
       );
+      await _addOrderTracking(db);
+      await _addCancellationHistory(db);
+      await _addPlanning(db);
     },
   );
 }
@@ -166,7 +220,18 @@ Future<List<Map<String, Object?>>> _readOrders({String? code}) async {
   final db = await _openWorkshop();
   return db.rawQuery(
     '''
-    SELECT o.code, o.issue, o.status, TRIM(COALESCE(d.brand || ' ', '') || d.model) AS model, c.name AS customer, o.pickup_date, o.customer_notified_at, c.id AS customer_id, c.phone AS customer_phone
+    SELECT o.code, o.issue, o.status, TRIM(COALESCE(d.brand || ' ', '') || d.model) AS model, c.name AS customer, o.pickup_date, o.pickup_minutes, o.customer_notified_at, c.id AS customer_id, c.phone AS customer_phone, o.received_at, o.planning_json, o.returned_at,
+           o.agreed_cents,
+           EXISTS (
+             SELECT 1 FROM budgets b
+             WHERE b.order_id = o.id
+           ) AS has_budget,
+           (
+             SELECT MAX(h.changed_at)
+             FROM order_status_history h
+             WHERE h.order_id = o.id
+               AND h.new_status = 'Presupuestado'
+           ) AS budget_followup_at
     FROM work_orders o
     JOIN devices d ON d.id = o.device_id
     JOIN customers c ON c.id = d.customer_id
@@ -177,6 +242,20 @@ Future<List<Map<String, Object?>>> _readOrders({String? code}) async {
   );
 }
 
+Future<bool> openWorkshopOrderDetails(BuildContext context, String code) async {
+  final orders = await _readOrders(code: V370OrderCode.normalize(code) ?? code);
+
+  if (orders.isEmpty || !context.mounted) {
+    return false;
+  }
+
+  await Navigator.of(context).push<void>(
+    MaterialPageRoute<void>(builder: (_) => _OrderDetails(order: orders.first)),
+  );
+
+  return true;
+}
+
 class WorkshopSampleLink extends StatelessWidget {
   const WorkshopSampleLink({super.key, required this.section});
 
@@ -184,6 +263,7 @@ class WorkshopSampleLink extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final (title, subtitle, icon) = switch (section) {
       'Clientes' => (
         'Cartera del taller',
@@ -204,10 +284,10 @@ class WorkshopSampleLink extends StatelessWidget {
 
     return Card(
       child: ListTile(
-        leading: Icon(icon, color: Theme.of(context).colorScheme.primary),
-        title: Text(title),
-        subtitle: Text(subtitle),
-        trailing: const Icon(Icons.chevron_right),
+        leading: V370Icon(icon, color: Theme.of(context).colorScheme.primary),
+        title: V370Text(title),
+        subtitle: V370Text(subtitle),
+        trailing: const V370Icon(Icons.chevron_right),
         onTap: () => Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (_) => _WorkshopRecords(title: title, section: section),
@@ -218,8 +298,30 @@ class WorkshopSampleLink extends StatelessWidget {
   }
 }
 
+// La devolución física es independiente del estado de cancelación.
+bool _pendingCancelledReturn(Map<String, Object?> row) =>
+    _normalizarEstadoOrden(row['status'] as String) == 'Cancelado' &&
+    row['returned_at'] == null;
+
+// Clasificación compartida entre Inicio y los filtros de órdenes.
+bool _matchesAttentionGroup(Map<String, Object?> row, String group) {
+  return switch (group) {
+    'Demoradas' => _planningAttention(row)?.kind == 'overdue',
+    'Impedimentos vencidos' => _planningAttention(row)?.kind == 'wait',
+    'Sin planificación' => _planningAttention(row)?.kind == 'unplanned',
+    'Pendientes de devolución' => _pendingCancelledReturn(row),
+    _ => false,
+  };
+}
+
 class _WorkshopRecords extends StatefulWidget {
-  const _WorkshopRecords({required this.title, required this.section});
+  const _WorkshopRecords({
+    required this.title,
+    required this.section,
+    this.initialGroup = 'Todas',
+  });
+
+  final String initialGroup;
 
   final String title;
   final String section;
@@ -233,8 +335,42 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
   final _searchController = TextEditingController();
   String _searchText = '';
   String? _statusFilter;
+  late String _groupFilter = widget.initialGroup;
+  Timer? _attentionTimer;
   Future<List<Map<String, Object?>>> _loadRows() =>
       widget.section == 'Clientes' ? _readCustomers() : _readOrders();
+
+  bool _qrOpen = false;
+
+  Future<void> _scanOrder() async {
+    if (_qrOpen) return;
+    _qrOpen = true;
+    FocusScope.of(context).unfocus();
+    try {
+      final order = await Navigator.of(context).push<Map<String, Object?>>(
+        MaterialPageRoute(builder: (_) => const _OrderQrScanner()),
+      );
+      if (!mounted || order == null) return;
+      // Read the current row again: no filters or search text affect QR lookup.
+      final code = order['code'] as String;
+      final opened = await openWorkshopOrderDetails(context, code);
+      if (!mounted) return;
+      if (!opened) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: V370Text('No se encontró la orden en este dispositivo.'),
+        ));
+      }
+      setState(() => _orders = _loadRows());
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: V370Text('No se pudo consultar la orden. Reintentá.'),
+        ));
+      }
+    } finally {
+      _qrOpen = false;
+    }
+  }
 
   Future<void> _startOrderFromList() async {
     final customer = await Navigator.of(context).push<Map<String, Object?>>(
@@ -244,7 +380,10 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(builder: (_) => _CustomerDetails(customer: customer)),
     );
-    if (mounted) setState(() { _orders = _loadRows(); });
+    if (mounted)
+      setState(() {
+        _orders = _loadRows();
+      });
   }
 
   Future<void> _addCustomer() async {
@@ -263,16 +402,23 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
   void initState() {
     super.initState();
     _orders = _loadRows();
+    if (widget.section != 'Clientes') {
+      _attentionTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+        if (mounted) setState(() {});
+      });
+    }
   }
 
   @override
   void dispose() {
+    _attentionTimer?.cancel();
     _searchController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final isCustomers = widget.section == 'Clientes';
 
     // Encabezado SoC del listado de ordenes.
@@ -280,31 +426,31 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
       backgroundColor: Colors.transparent,
       appBar: !isCustomers
           ? OrdenSocHeader(
-              title: const Text('Órdenes'),
+              title: const V370Text('Órdenes'),
               showSectionMenu: false,
               headerActions: const [],
               actions: [
                 Padding(
                   padding: const EdgeInsets.only(right: 4),
                   child: IconButton(
-                    tooltip: 'Nueva orden',
+                    tooltip: v370UiNullable('Nueva orden'),
                     onPressed: _startOrderFromList,
-                    icon: const Icon(Icons.add),
+                    icon: const V370Icon(Icons.add),
                   ),
                 ),
               ],
             )
           : OrdenSocHeader(
               // Estilo de Cartera del taller.
-              title: Text(widget.title),
+              title: V370Text(widget.title),
               showBackButton: true,
               showSectionMenu: false,
               headerActions: [
-                  IconButton(
-                    tooltip: 'Nuevo cliente',
-                    onPressed: _addCustomer,
-                    icon: const Icon(Icons.person_add_outlined),
-                  ),
+                IconButton(
+                  tooltip: v370UiNullable('Nuevo cliente'),
+                  onPressed: _addCustomer,
+                  icon: const V370Icon(Icons.person_add_outlined),
+                ),
               ],
             ),
       body: FutureBuilder<List<Map<String, Object?>>>(
@@ -313,8 +459,10 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
           if (snapshot.hasError) {
             return Center(
               child: OutlinedButton(
-                onPressed: () => setState(() { _orders = _loadRows(); }),
-                child: const Text('Error al leer SQLite. Reintentar'),
+                onPressed: () => setState(() {
+                  _orders = _loadRows();
+                }),
+                child: const V370Text('Error al leer SQLite. Reintentar'),
               ),
             );
           }
@@ -324,52 +472,415 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
             return const Center(child: CircularProgressIndicator());
           }
           final visibleOrders = orders.where((row) {
-            if (!isCustomers &&
-                _statusFilter != null &&
-                _normalizarEstadoOrden(row['status'] as String) != _statusFilter) {
-              return false;
+            if (!isCustomers) {
+              final status = _normalizarEstadoOrden(row['status'] as String);
+              if (_statusFilter != null && status != _statusFilter) {
+                return false;
+              }
+              // Los grupos son filtros de vista, no estados de SQLite.
+              final matchesGroup = switch (_groupFilter) {
+                'En proceso' => const {
+                  'Pendiente',
+                  'Diagnóstico',
+                  'Presupuestado',
+                  'Reparación',
+                }.contains(status),
+                'Demoradas' ||
+                'Impedimentos vencidos' ||
+                'Sin planificación' ||
+                'Pendientes de devolución' => _matchesAttentionGroup(
+                  row,
+                  _groupFilter,
+                ),
+                'Listas' => status == 'Entregar',
+                'Entregadas' => status == 'Retirado',
+                'Canceladas' => status == 'Cancelado',
+                _ => true,
+              };
+              if (!matchesGroup) return false;
             }
             final fields = isCustomers
                 ? [row['customer'], row['customer_phone']]
                 : [row['code'], row['customer'], row['model']];
+            final normalizedSearch = V370OrderCode.normalize(_searchText);
+            if (!isCustomers && normalizedSearch != null &&
+                row['code'] == normalizedSearch) return true;
             return fields.any(
               (value) =>
                   value?.toString().toLowerCase().contains(_searchText) ??
                   false,
             );
           }).toList();
-          if (orders.isEmpty) {
-            return Center(
-              child: Text(
-                isCustomers
-                    ? 'Todavía no hay clientes.'
-                    : 'Todavía no hay órdenes.',
-              ),
-            );
+          if (orders.isEmpty && isCustomers) {
+            return const Center(child: V370Text('Todavía no hay clientes.'));
           }
 
           final search = TextField(
             controller: _searchController,
             decoration: InputDecoration(
-              prefixIcon: const Icon(Icons.search),
+              prefixIcon: const V370Icon(Icons.search),
 
               border: const OutlineInputBorder(),
               filled: isCustomers ? true : null,
-              fillColor: isCustomers ? const Color(0xff20242b) : null,
+              fillColor: isCustomers
+                  ? v370UiColor(context, const Color(0xff20242b))
+                  : null,
 
               isDense: !isCustomers,
-              labelText: isCustomers
-                  ? 'Buscar por nombre o teléfono'
-                  : 'Buscar órdenes',
-              hintText: isCustomers ? null : 'Código, cliente o equipo',
+              labelText: v370UiNullable(
+                isCustomers ? 'Buscar por nombre o teléfono' : 'Buscar órdenes',
+              ),
+              hintText: v370UiNullable(
+                isCustomers ? null : 'Código, cliente o equipo',
+              ),
             ),
             onChanged: (value) =>
                 setState(() => _searchText = value.trim().toLowerCase()),
           );
 
+          // Alta fidelidad: solo cambia la presentación del listado de órdenes.
+          // Los filtros, las consultas SQLite y la navegación siguen intactos.
+          if (!isCustomers) {
+            final cyan = v370UiColor(context, const Color(0xFF20D8EF));
+            final violet = v370UiColor(context, const Color(0xFFB8A0E8));
+            final panel = v370UiColor(context, const Color(0xFF1B222C));
+            final border = v370UiColor(context, const Color(0xFF34404B));
+            return Stack(
+              children: [
+                ListView(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 96),
+                  children: [
+                    V370Text(
+                      'Gestión de órdenes de servicio',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: v370UiColor(context, const Color(0xFF9EAAB8)),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                              controller: _searchController,
+                              decoration: InputDecoration(
+                                hintText: v370UiNullable(
+                                  'Buscar orden, cliente o equipo',
+                                ),
+                                prefixIcon: V370Icon(Icons.search, color: cyan),
+                                filled: true,
+                                fillColor: panel,
+                                isDense: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                              onChanged: (value) => setState(
+                                () => _searchText = value.trim().toLowerCase(),
+                              ),
+                            ),
+                        ),
+                        const SizedBox(width: 8),
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: panel,
+                            border: Border.all(color: border),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: IconButton(
+                            tooltip: v370Tr(context, 'Escanear orden'),
+                            onPressed: _scanOrder,
+                            icon: Icon(Icons.qr_code_scanner, color: violet),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    // Filtros adaptables: todos visibles, sin desplazamiento horizontal.
+                    Wrap(
+                      spacing: 7,
+                      runSpacing: 0,
+                      children: [
+                        for (final group in const [
+                          'Todas',
+                          'En proceso',
+                          'Listas',
+                          'Entregadas',
+                          'Canceladas',
+                          'Demoradas',
+                          'Impedimentos vencidos',
+                          'Sin planificación',
+                          'Pendientes de devolución',
+                        ])
+                          ChoiceChip(
+                            label: V370Text(
+                              group,
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            selected: _groupFilter == group,
+                            selectedColor:
+                                Theme.of(context).brightness == Brightness.light
+                                ? const Color(0xffd8eef3)
+                                : cyan,
+                            backgroundColor: panel,
+                            labelStyle: TextStyle(
+                              color: _groupFilter == group
+                                  ? const Color(0xFF07141B)
+                                  : v370UiColor(
+                                      context,
+                                      const Color(0xFFCFD8E1),
+                                    ),
+                            ),
+                            onSelected: (_) =>
+                                setState(() => _groupFilter = group),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        V370Icon(Icons.filter_list, color: violet, size: 18),
+                        const SizedBox(width: 7),
+                        const V370Text(
+                          'Estado',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              isExpanded: true,
+                              isDense: true,
+                              value: _statusFilter ?? 'Todos',
+                              dropdownColor: panel,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: v370UiColor(
+                                  context,
+                                  const Color(0xFFE6EDF3),
+                                ),
+                              ),
+                              items: [
+                                for (final value in [
+                                  'Todos',
+                                  ..._OrderDetailsState._statuses,
+                                ])
+                                  DropdownMenuItem(
+                                    value: value,
+                                    child: V370Text(
+                                      value == 'Retirado'
+                                          ? 'Entregado'
+                                          : value == 'Entregar'
+                                          ? 'Listo para entregar'
+                                          : value,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                              ],
+                              onChanged: (value) => setState(
+                                () => _statusFilter = value == 'Todos'
+                                    ? null
+                                    : value,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '${visibleOrders.length} de ${orders.length}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: v370UiColor(
+                              context,
+                              const Color(0xFF9EAAB8),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    if (visibleOrders.isEmpty)
+                      const Card(
+                        child: ListTile(
+                          leading: V370Icon(Icons.search_off),
+                          title: V370Text('Sin órdenes que coincidan'),
+                          subtitle: V370Text(
+                            'Probá con otra búsqueda o filtro.',
+                          ),
+                        ),
+                      ),
+                    for (final order in visibleOrders)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 9),
+                        child: Material(
+                          color: panel,
+                          borderRadius: BorderRadius.circular(13),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(13),
+                            onTap: () async {
+                              await Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) => _OrderDetails(order: order),
+                                ),
+                              );
+                              if (!mounted) return;
+                              setState(() {
+                                _orders = _loadRows();
+                              });
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 12,
+                              ),
+                              decoration: BoxDecoration(
+                                border: Border.all(color: border, width: .8),
+                                borderRadius: BorderRadius.circular(13),
+                              ),
+                              child: Row(
+                                children: [
+                                  V370Icon(
+                                    Icons.phone_android,
+                                    color: cyan,
+                                    size: 23,
+                                  ),
+                                  const SizedBox(width: 11),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '${order['code']}',
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w700,
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          '${order['model']}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          '${order['customer']}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: v370UiColor(
+                                              context,
+                                              const Color(0xFFA7B2C0),
+                                            ),
+                                          ),
+                                        ),
+                                        if (_planningAttention(order)
+                                            case final alert?) ...[
+                                          const SizedBox(height: 5),
+                                          V370Text(
+                                            alert.label,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: v370UiColor(
+                                                context,
+                                                alert.color,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                        if (_pendingCancelledReturn(order)) ...[
+                                          const SizedBox(height: 5),
+                                          V370Text(
+                                            'Pendiente de devolución',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: v370UiColor(
+                                                context,
+                                                const Color(0xffE7C6A5),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  _OrderStatusBadge(
+                                    status: _normalizarEstadoOrden(
+                                      order['status'] as String,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 3),
+                                  const V370Icon(
+                                    Icons.chevron_right,
+                                    color: Color(0xFF8D9BA9),
+                                    size: 18,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            );
+          }
+
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Chip(
+                    label: V370Text(
+                      isCustomers
+                          ? 'Clientes registrados: ${orders.length}'
+                          : 'Órdenes totales: ${orders.length}',
+                    ),
+                  ),
+                ),
+              ),
+              if (!isCustomers && visibleOrders.length != orders.length)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    'Mostrando ${visibleOrders.length} de ${orders.length}',
+                  ),
+                ),
+              if (!isCustomers)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      for (final group in const [
+                        'Todas',
+                        'En proceso',
+                        'Listas',
+                        'Entregadas',
+                        'Canceladas',
+                      ])
+                        ChoiceChip(
+                          label: V370Text(group),
+                          selected: _groupFilter == group,
+                          onSelected: (_) =>
+                              setState(() => _groupFilter = group),
+                        ),
+                    ],
+                  ),
+                ),
               if (isCustomers)
                 search
               else
@@ -378,8 +889,8 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                     final status = DropdownButtonFormField<String>(
                       isExpanded: true,
                       initialValue: _statusFilter ?? 'Todos',
-                      decoration: const InputDecoration(
-                        labelText: 'Estado',
+                      decoration: InputDecoration(
+                        labelText: v370UiNullable('Estado'),
                         border: OutlineInputBorder(),
                         isDense: true,
                       ),
@@ -390,7 +901,10 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                         ])
                           DropdownMenuItem(
                             value: value,
-                            child: Text(value, overflow: TextOverflow.ellipsis),
+                            child: V370Text(
+                              value,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                       ],
                       onChanged: (value) => setState(
@@ -413,7 +927,7 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                   },
                 ),
               const SizedBox(height: 12),
-              Text(
+              V370Text(
                 isCustomers
                     ? '${visibleOrders.length} clientes'
                     : '${visibleOrders.length} órdenes',
@@ -423,8 +937,8 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
               if (visibleOrders.isEmpty)
                 Card(
                   child: ListTile(
-                    leading: const Icon(Icons.search_off),
-                    title: Text(
+                    leading: const V370Icon(Icons.search_off),
+                    title: V370Text(
                       isCustomers
                           ? 'Sin clientes que coincidan'
                           : 'Sin órdenes que coincidan',
@@ -432,14 +946,14 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                     subtitle: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('Probá con otra búsqueda o filtro.'),
+                        const V370Text('Probá con otra búsqueda o filtro.'),
                         if (!isCustomers && _searchText.isNotEmpty)
                           TextButton(
                             onPressed: () {
                               _searchController.clear();
                               setState(() => _searchText = '');
                             },
-                            child: const Text('Limpiar búsqueda'),
+                            child: const V370Text('Limpiar búsqueda'),
                           ),
                       ],
                     ),
@@ -448,7 +962,9 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
 
               for (final (index, order) in visibleOrders.indexed)
                 Card(
-                  color: isCustomers ? const Color(0xff20242b) : null,
+                  color: isCustomers
+                      ? v370UiColor(context, const Color(0xff20242b))
+                      : null,
                   elevation: isCustomers ? 0 : null,
                   margin: isCustomers ? const EdgeInsets.only(bottom: 8) : null,
                   clipBehavior: isCustomers ? Clip.antiAlias : null,
@@ -463,12 +979,12 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                           // Acento alternado de Cartera.
                           child: ColoredBox(
                             color: index.isEven
-                                ? const Color(0xff09ccea)
-                                : const Color(0xffdd99f7),
+                                ? v370UiColor(context, const Color(0xff09ccea))
+                                : v370UiColor(context, const Color(0xffdd99f7)),
                           ),
                         ),
                       ListTile(
-                        leading: Icon(
+                        leading: V370Icon(
                           isCustomers
                               ? Icons.person_outline
                               : Icons.phone_android,
@@ -477,7 +993,7 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                           (isCustomers ? order['customer'] : order['model'])
                               as String,
                         ),
-                        subtitle: Text(
+                        subtitle: V370Text(
                           isCustomers
                               ? (order['customer_phone'] as String? ??
                                     'Sin teléfono registrado')
@@ -485,18 +1001,27 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                         ),
                         trailing: isCustomers
                             ? IconButton(
-                                tooltip: 'Eliminar cliente',
-                                icon: const Icon(Icons.delete_outline),
+                                tooltip: v370UiNullable('Eliminar cliente'),
+                                icon: const V370Icon(
+                                  Icons.delete_outline,
+                                  color: Color(0xFFFF6675),
+                                ),
                                 onPressed: () => _deleteWorkshopRecord(
-                                  context, _DeleteTarget.customer,
+                                  context,
+                                  _DeleteTarget.customer,
                                   order['customer_id']!,
                                   onDeleted: () {
-                                    if (mounted) setState(() { _orders = _loadRows(); });
+                                    if (mounted)
+                                      setState(() {
+                                        _orders = _loadRows();
+                                      });
                                   },
                                 ),
                               )
                             : _OrderStatusBadge(
-                                status: _normalizarEstadoOrden(order['status'] as String),
+                                status: _normalizarEstadoOrden(
+                                  order['status'] as String,
+                                ),
                               ),
                         onTap: () async {
                           await Navigator.of(context).push(
@@ -507,7 +1032,9 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                             ),
                           );
                           if (!mounted) return;
-                          setState(() { _orders = _loadRows(); });
+                          setState(() {
+                            _orders = _loadRows();
+                          });
                         },
                       ),
                     ],
@@ -523,7 +1050,9 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
 }
 
 class _OrderDetails extends StatefulWidget {
-  const _OrderDetails({required this.order});
+  const _OrderDetails({required this.order, this.attentionTarget});
+
+  final String? attentionTarget;
 
   final Map<String, Object?> order;
 
@@ -532,6 +1061,36 @@ class _OrderDetails extends StatefulWidget {
 }
 
 class _OrderDetailsState extends State<_OrderDetails> {
+  final GlobalKey _attentionSectionKey = GlobalKey();
+  bool _attentionHighlight = true;
+  bool _attentionScrollScheduled = false;
+  Timer? _attentionHighlightTimer;
+
+  @override
+  void dispose() {
+    _attentionHighlightTimer?.cancel();
+    super.dispose();
+  }
+
+  void _scrollToAttention() {
+    if (_attentionScrollScheduled || widget.attentionTarget == null) return;
+    _attentionScrollScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final targetContext = _attentionSectionKey.currentContext;
+      if (targetContext == null) return;
+      Scrollable.ensureVisible(
+        targetContext,
+        duration: const Duration(milliseconds: 400),
+        curve: Curves.easeInOut,
+        alignment: 0.12,
+      );
+      _attentionHighlightTimer = Timer(const Duration(seconds: 5), () {
+        if (mounted) setState(() => _attentionHighlight = false);
+      });
+    });
+  }
+
   late Future<String?> _workPerformed = _loadOrderText('work_performed');
   late Future<String?> _observation = _loadOrderText('follow_up_notes');
 
@@ -563,7 +1122,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
       context: context,
       builder: (dialog) => AlertDialog(
         scrollable: true,
-        title: Text(
+        title: V370Text(
           work
               ? 'Trabajo realizado'
               : (previous == null
@@ -579,22 +1138,22 @@ class _OrderDetailsState extends State<_OrderDetails> {
             maxLines: 8,
             keyboardType: TextInputType.multiline,
             decoration: InputDecoration(
-              labelText: work
-                  ? 'Trabajo realizado'
-                  : 'Observaciones de seguimiento',
+              labelText: v370UiNullable(
+                work ? 'Trabajo realizado' : 'Observaciones de seguimiento',
+              ),
             ),
             onChanged: (value) => text = value,
             validator: (value) => (value ?? '').trim().isEmpty
                 ? work
-                      ? 'Ingresá el trabajo realizado.'
-                      : 'Ingresá una observación.'
+                      ? v370UiLabel('Ingresá el trabajo realizado.')
+                      : v370UiLabel('Ingresá una observación.')
                 : null,
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
@@ -602,7 +1161,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
                 Navigator.of(dialog).pop(text.trim());
               }
             },
-            child: const Text('Guardar'),
+            child: const V370Text('Guardar'),
           ),
         ],
       ),
@@ -615,8 +1174,10 @@ class _OrderDetailsState extends State<_OrderDetails> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
-        title: Text(work ? 'Borrar trabajo realizado' : 'Borrar observación'),
-        content: Text(
+        title: V370Text(
+          work ? 'Borrar trabajo realizado' : 'Borrar observación',
+        ),
+        content: V370Text(
           work
               ? 'Se borrará el trabajo realizado de esta orden.'
               : 'Se borrará el texto de seguimiento de esta orden.',
@@ -624,11 +1185,16 @@ class _OrderDetailsState extends State<_OrderDetails> {
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(false),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialog).pop(true),
-            child: const Text('Borrar'),
+            child: V370Text(
+              'Borrar',
+              style: TextStyle(
+                color: v370UiColor(context, const Color(0xFFFF6675)),
+              ),
+            ),
           ),
         ],
       ),
@@ -661,7 +1227,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
         );
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('La orden cambió. Revisá el texto y reintentá.'),
+            content: V370Text('La orden cambió. Revisá el texto y reintentá.'),
           ),
         );
         return;
@@ -670,7 +1236,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar el texto.')),
+          const SnackBar(content: V370Text('No se pudo guardar el texto.')),
         );
       }
     } finally {
@@ -687,8 +1253,8 @@ class _OrderDetailsState extends State<_OrderDetails> {
         }
         if (snapshot.hasError) {
           return ListTile(
-            title: const Text('No se pudo cargar el texto.'),
-            subtitle: const Text('Tocá para reintentar.'),
+            title: const V370Text('No se pudo cargar el texto.'),
+            subtitle: const V370Text('Tocá para reintentar.'),
             onTap: () => _setOrderText(
               work,
               _loadOrderText(work ? 'work_performed' : 'follow_up_notes'),
@@ -700,10 +1266,10 @@ class _OrderDetailsState extends State<_OrderDetails> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             ListTile(
-              title: Text(
+              title: V370Text(
                 work ? 'Trabajo realizado' : 'Observaciones de seguimiento',
               ),
-              subtitle: Text(
+              subtitle: V370Text(
                 text ?? (work ? 'Sin trabajo registrado' : 'Sin observaciones'),
               ),
             ),
@@ -716,14 +1282,19 @@ class _OrderDetailsState extends State<_OrderDetails> {
                     onPressed: _saving
                         ? null
                         : () => _editObservation(text, work),
-                    child: Text(text == null ? 'Agregar' : 'Editar'),
+                    child: V370Text(text == null ? 'Agregar' : 'Editar'),
                   ),
                   if (text != null)
                     TextButton(
                       onPressed: _saving
                           ? null
                           : () => _deleteObservation(text, work),
-                      child: const Text('Borrar'),
+                      child: V370Text(
+                        'Borrar',
+                        style: TextStyle(
+                          color: v370UiColor(context, const Color(0xFFFF6675)),
+                        ),
+                      ),
                     ),
                 ],
               ),
@@ -742,13 +1313,15 @@ class _OrderDetailsState extends State<_OrderDetails> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         scrollable: true,
-        backgroundColor: const Color(0xff22272f),
+        backgroundColor: v370UiColor(context, const Color(0xff22272f)),
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
-          side: const BorderSide(color: Color(0xff454b55)),
+          side: BorderSide(
+            color: v370UiColor(context, const Color(0xff454b55)),
+          ),
         ),
-        title: const Text('Editar problema informado'),
+        title: const V370Text('Editar problema informado'),
         content: Form(
           key: form,
           child: TextFormField(
@@ -756,20 +1329,20 @@ class _OrderDetailsState extends State<_OrderDetails> {
             autofocus: true,
             minLines: 2,
             maxLines: 5,
-            decoration: const InputDecoration(
-              labelText: 'Descripción',
+            decoration: InputDecoration(
+              labelText: v370UiNullable('Descripción'),
               border: OutlineInputBorder(),
             ),
             onChanged: (value) => input = value,
             validator: (value) => (value ?? '').trim().isEmpty
-                ? 'Ingresá una descripción.'
+                ? v370UiLabel('Ingresá una descripción.')
                 : null,
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
@@ -777,7 +1350,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
                 Navigator.of(dialogContext).pop(input.trim());
               }
             },
-            child: const Text('Guardar'),
+            child: const V370Text('Guardar'),
           ),
         ],
       ),
@@ -804,7 +1377,9 @@ class _OrderDetailsState extends State<_OrderDetails> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar la descripción.')),
+          const SnackBar(
+            content: V370Text('No se pudo guardar la descripción.'),
+          ),
         );
       }
     } finally {
@@ -819,13 +1394,18 @@ class _OrderDetailsState extends State<_OrderDetails> {
     'Reparación',
     'Entregar',
     'Retirado',
+    'Cancelado',
   ];
 
-
-  late String _status =
-      _normalizarEstadoOrden(widget.order['status'] as String);
+  late String _status = _normalizarEstadoOrden(
+    widget.order['status'] as String,
+  );
   late String _reportedIssue = widget.order['issue'] as String;
   bool _saving = false;
+  int _detailTab = 0;
+  late Future<List<Map<String, Object?>>> _detailHistory = _readStatusHistory(
+    _code,
+  );
 
   late var _finance = _loadFinance();
 
@@ -841,30 +1421,35 @@ class _OrderDetailsState extends State<_OrderDetails> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
-        title: const Text('Aceptar presupuesto'),
-        content: Text(
-          'El importe acordado quedará fijado en ${_money(total)}.',
+        title: V370Text(
+          finance.agreed == null
+              ? 'Aceptar presupuesto'
+              : 'Actualizar importe acordado',
+        ),
+        content: V370Text(
+          '${finance.agreed == null ? '' : 'Importe anterior: ${_money(finance.agreed!)}\n'}'
+          'Importe nuevo: ${_money(total)}\n'
+          '${total < finance.received ? 'Cobrado en exceso' : 'Saldo pendiente'}: ${_money((total - finance.received).abs())}\n\n'
+          'Los pagos registrados se conservan. Si cambia el importe, se desmarca Cobrado sin eliminar pagos.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(false),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialog).pop(true),
-            child: const Text('Aceptar'),
+            child: const V370Text('Aceptar'),
           ),
         ],
       ),
     );
     if (!mounted || confirmed != true) return;
     await _updateFinance((txn, current) async {
-      if (current.agreed != null || current.quoted != total) {
+      if (current != finance || current.quoted != total) {
         throw StateError('El presupuesto cambió. Revisá el importe.');
       }
-      if (total < current.received) {
-        throw StateError('El total es menor que los cobros registrados.');
-      }
+      if (current.agreed != total) await _clearPaidMarker(txn, current.id);
       await txn.update(
         'work_orders',
         {'agreed_cents': total},
@@ -874,7 +1459,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
     });
   }
 
-  Future<void> _editDeposit(_OrderFinance finance) async {
+  Future<void> _editRecordedPayment(_OrderFinance finance) async {
     if (_saving) return;
 
     final List<Map<String, Object?>> deposits;
@@ -882,15 +1467,15 @@ class _OrderDetailsState extends State<_OrderDetails> {
       final db = await _openWorkshop();
       deposits = await db.query(
         'order_payments',
-        columns: ['id', 'amount_cents', 'received_at'],
-        where: 'order_id = ? AND is_deposit = 1',
+        columns: ['id', 'amount_cents', 'received_at', 'is_deposit'],
+        where: 'order_id = ?',
         whereArgs: [finance.id],
         orderBy: 'received_at DESC, id DESC',
       );
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudieron leer las señas.')),
+          const SnackBar(content: V370Text('No se pudieron leer los pagos.')),
         );
       }
       return;
@@ -902,14 +1487,14 @@ class _OrderDetailsState extends State<_OrderDetails> {
         : await showDialog<Map<String, Object?>>(
             context: context,
             builder: (dialog) => SimpleDialog(
-              title: const Text('Elegí la seña que querés editar'),
+              title: const V370Text('Elegí el pago o seña que querés editar'),
               children: [
                 for (final row in deposits)
                   SimpleDialogOption(
                     onPressed: () => Navigator.of(dialog).pop(row),
-                    child: Text(
+                    child: V370Text(
                       '${_displayDate(DateTime.fromMillisecondsSinceEpoch(row['received_at'] as int))}'
-                      ' · ${_money(row['amount_cents'] as int)}',
+                      ' · ${row['is_deposit'] == 1 ? 'Seña' : 'Cobro'} · ${_money(row['amount_cents'] as int)}',
                     ),
                   ),
               ],
@@ -926,25 +1511,33 @@ class _OrderDetailsState extends State<_OrderDetails> {
     final corrected = await showDialog<int>(
       context: context,
       builder: (dialog) => AlertDialog(
-        backgroundColor: const Color(0xff22272f),
+        backgroundColor: v370UiColor(context, const Color(0xff22272f)),
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
-          side: const BorderSide(color: Color(0xff454b55)),
+          side: BorderSide(
+            color: v370UiColor(context, const Color(0xff454b55)),
+          ),
         ),
-        title: const Text('Editar seña'),
+        title: V370Text(
+          deposit['is_deposit'] == 1 ? 'Editar seña' : 'Editar cobro',
+        ),
         content: Form(
           key: form,
           child: TextFormField(
             initialValue: input,
             autofocus: true,
-            decoration: const InputDecoration(labelText: 'Importe en pesos'),
+            decoration: InputDecoration(
+              labelText: v370UiNullable('Importe en pesos'),
+              helperText: v370UiNullable('La corrección desmarca Cobrado.'),
+              helperMaxLines: 2,
+            ),
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             onChanged: (value) => input = value,
             validator: (value) {
               final cents = _parseAmount(value ?? '');
               if (cents == null || cents <= 0) {
-                return 'Ingresá un importe válido.';
+                return v370UiLabel('Ingresá un importe válido.');
               }
               return null;
             },
@@ -953,7 +1546,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
@@ -961,7 +1554,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
                 Navigator.of(dialog).pop(_parseAmount(input));
               }
             },
-            child: const Text('Guardar corrección'),
+            child: const V370Text('Guardar corrección'),
           ),
         ],
       ),
@@ -969,45 +1562,43 @@ class _OrderDetailsState extends State<_OrderDetails> {
 
     if (!mounted || corrected == null || corrected == previous) return;
     await _updateFinance((txn, current) async {
-      if (current.paid) {
-        throw StateError('Desmarcá Cobrado antes de editar la seña.');
-      }
-      final agreed = current.agreed;
-
-      if (agreed != null && current.received - previous + corrected > agreed) {
-        throw StateError('La corrección supera el importe acordado.');
-      }
+      await _clearPaidMarker(txn, current.id);
 
       final updated = await txn.update(
         'order_payments',
         {'amount_cents': corrected},
         where:
-            'id = ? AND order_id = ? AND is_deposit = 1 AND amount_cents = ?',
-        whereArgs: [deposit['id'], current.id, previous],
+            'id = ? AND order_id = ? AND amount_cents = ? AND received_at = ?',
+        whereArgs: [
+          deposit['id'],
+          current.id,
+          previous,
+          deposit['received_at'],
+        ],
       );
       if (updated != 1) {
-        throw StateError('La seña cambió. Volvé a abrirla para editarla.');
+        throw StateError('El pago cambió. Volvé a abrirlo para editarlo.');
       }
     });
   }
 
-  Future<void> _deleteDeposit(_OrderFinance finance) async {
-    if (_saving || finance.paid) return;
+  Future<void> _deleteRecordedPayment(_OrderFinance finance) async {
+    if (_saving) return;
 
     final List<Map<String, Object?>> deposits;
     try {
       final db = await _openWorkshop();
       deposits = await db.query(
         'order_payments',
-        columns: ['id', 'amount_cents', 'received_at'],
-        where: 'order_id = ? AND is_deposit = 1',
+        columns: ['id', 'amount_cents', 'received_at', 'is_deposit'],
+        where: 'order_id = ?',
         whereArgs: [finance.id],
         orderBy: 'received_at DESC, id DESC',
       );
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudieron leer las señas.')),
+          const SnackBar(content: V370Text('No se pudieron leer los pagos.')),
         );
       }
       return;
@@ -1018,7 +1609,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
       final date = DateTime.fromMillisecondsSinceEpoch(
         deposit['received_at'] as int,
       );
-      return '${_displayDate(date)} · ${_money(deposit['amount_cents'] as int)}';
+      return '${_displayDate(date)} · ${deposit['is_deposit'] == 1 ? 'Seña' : 'Cobro'} · ${_money(deposit['amount_cents'] as int)}';
     }
 
     final deposit = deposits.length == 1
@@ -1026,7 +1617,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
         : await showDialog<Map<String, Object?>>(
             context: context,
             builder: (dialog) => SimpleDialog(
-              title: const Text('Elegí la seña que querés eliminar'),
+              title: const V370Text('Elegí el pago o seña que querés eliminar'),
               children: [
                 for (final row in deposits)
                   SimpleDialogOption(
@@ -1041,19 +1632,26 @@ class _OrderDetailsState extends State<_OrderDetails> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
-        title: const Text('Eliminar seña'),
-        content: Text(
-          'Se eliminará la seña del ${label(deposit)}.\n\n'
-          'El saldo se recalculará. Podés registrar una nueva seña después.',
+        title: V370Text(
+          deposit['is_deposit'] == 1 ? 'Eliminar seña' : 'Eliminar cobro',
+        ),
+        content: V370Text(
+          'Se eliminará el registro del ${label(deposit)}.\n\n'
+          'El saldo se recalculará y se desmarcará Cobrado. Los demás pagos se conservan.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(false),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialog).pop(true),
-            child: const Text('Eliminar seña'),
+            child: V370Text(
+              'Eliminar registro',
+              style: TextStyle(
+                color: v370UiColor(context, const Color(0xFFFF6675)),
+              ),
+            ),
           ),
         ],
       ),
@@ -1061,13 +1659,11 @@ class _OrderDetailsState extends State<_OrderDetails> {
     if (!mounted || confirmed != true) return;
 
     await _updateFinance((txn, current) async {
-      if (current.paid) {
-        throw StateError('Desmarcá Cobrado antes de eliminar la seña.');
-      }
+      await _clearPaidMarker(txn, current.id);
       final deleted = await txn.delete(
         'order_payments',
         where:
-            'id = ? AND order_id = ? AND is_deposit = 1 '
+            'id = ? AND order_id = ? '
             'AND amount_cents = ? AND received_at = ?',
         whereArgs: [
           deposit['id'],
@@ -1077,7 +1673,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
         ],
       );
       if (deleted != 1) {
-        throw StateError('La seña cambió. Revisá el resumen económico.');
+        throw StateError('El pago cambió. Revisá el resumen económico.');
       }
     });
   }
@@ -1095,24 +1691,28 @@ class _OrderDetailsState extends State<_OrderDetails> {
     final amount = await showDialog<int>(
       context: context,
       builder: (dialog) => AlertDialog(
-        backgroundColor: const Color(0xff22272f),
+        backgroundColor: v370UiColor(context, const Color(0xff22272f)),
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
-          side: const BorderSide(color: Color(0xff454b55)),
+          side: BorderSide(
+            color: v370UiColor(context, const Color(0xff454b55)),
+          ),
         ),
-        title: Text(deposit ? 'Registrar seña' : 'Registrar cobro'),
+        title: V370Text(deposit ? 'Registrar seña' : 'Registrar cobro'),
         content: Form(
           key: form,
           child: TextFormField(
             autofocus: true,
-            decoration: const InputDecoration(labelText: 'Importe en pesos'),
+            decoration: InputDecoration(
+              labelText: v370UiNullable('Importe en pesos'),
+            ),
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             onChanged: (value) => input = value,
             validator: (value) {
               final amount = _parseAmount(value ?? '');
               if (amount == null || amount <= 0) {
-                return 'Ingresá un importe válido.';
+                return v370UiLabel('Ingresá un importe válido.');
               }
               if (remaining != null && amount > remaining) {
                 return 'El importe supera el saldo.';
@@ -1124,7 +1724,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
@@ -1132,7 +1732,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
                 Navigator.of(dialog).pop(_parseAmount(input));
               }
             },
-            child: const Text('Confirmar cobro'),
+            child: const V370Text('Confirmar cobro'),
           ),
         ],
       ),
@@ -1166,15 +1766,18 @@ class _OrderDetailsState extends State<_OrderDetails> {
         await update(txn, await _readOrderFinance(txn, _code));
         return _readOrderFinance(txn, _code);
       });
+      v370SyncWorkshopReminders();
     } on StateError catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
+            .showSnackBar(SnackBar(content: V370Text(error.message)));
       }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar el movimiento.')),
+          const SnackBar(
+            content: V370Text('No se pudo guardar el movimiento.'),
+          ),
         );
       }
     } finally {
@@ -1195,8 +1798,10 @@ class _OrderDetailsState extends State<_OrderDetails> {
         return OutlinedButton(
           onPressed: _saving
               ? null
-              : () => setState(() { _finance = _loadFinance(); }),
-          child: const Text('No se pudo leer el resumen. Reintentar'),
+              : () => setState(() {
+                  _finance = _loadFinance();
+                }),
+          child: const V370Text('No se pudo leer el resumen. Reintentar'),
         );
       }
       if (snapshot.connectionState != ConnectionState.done) {
@@ -1212,8 +1817,41 @@ class _OrderDetailsState extends State<_OrderDetails> {
         child: Column(
           children: [
             ListTile(
-              title: Text(agreed == null ? 'Presupuesto' : 'Importe acordado'),
-              trailing: Text(
+              title: const V370Text('Conceptos sin vínculo a inventario'),
+              trailing: Text(_money(finance.otherQuoted)),
+            ),
+            ListTile(
+              leading: const V370Icon(Icons.inventory_2_outlined),
+              title: const V370Text('Repuestos vinculados al presupuesto'),
+              subtitle: const V370Text('Precio al cliente · no coste interno'),
+              trailing: Text(_money(finance.partsQuoted)),
+              onTap: _saving
+                  ? null
+                  : () async {
+                      await Navigator.of(context).push<bool>(
+                        MaterialPageRoute(
+                          builder: (_) => _BudgetEditor(code: _code),
+                        ),
+                      );
+                      if (mounted)
+                        setState(() {
+                          _finance = _loadFinance();
+                        });
+                    },
+            ),
+            if (agreed != null && quoted != null && agreed != quoted)
+              ListTile(
+                title: const V370Text('Nuevo total cotizado'),
+                subtitle: const V370Text(
+                  'Pendiente de confirmar · saldo acordado sin cambios',
+                ),
+                trailing: Text(_money(quoted)),
+              ),
+            ListTile(
+              title: V370Text(
+                agreed == null ? 'Presupuesto' : 'Importe acordado',
+              ),
+              trailing: V370Text(
                 agreed != null
                     ? _money(agreed)
                     : quoted == null
@@ -1222,32 +1860,44 @@ class _OrderDetailsState extends State<_OrderDetails> {
               ),
             ),
             ListTile(
-              title: const Text('Seña recibida'),
+              title: const V370Text('Seña recibida'),
               trailing: Text(_money(finance.deposits)),
             ),
             ListTile(
-              title: Text(
+              title: const V370Text('Otros pagos recibidos'),
+              trailing: Text(_money(finance.received - finance.deposits)),
+            ),
+            ListTile(
+              title: const V370Text('Total recibido'),
+              trailing: Text(_money(finance.received)),
+            ),
+            ListTile(
+              title: V370Text(
                 balance != null && balance < 0
                     ? 'Cobrado por encima del presupuesto'
                     : 'Saldo pendiente',
               ),
-              trailing: Text(
+              trailing: V370Text(
                 balance == null ? 'Por calcular' : _money(balance.abs()),
               ),
             ),
-            if (agreed == null && quoted != null)
+            if (quoted != null && agreed != quoted)
               TextButton(
                 onPressed: _saving ? null : () => _acceptBudget(finance),
-                child: const Text('Aceptar presupuesto'),
+                child: V370Text(
+                  agreed == null
+                      ? 'Aceptar presupuesto'
+                      : 'Confirmar nuevo total',
+                ),
               ),
-            if (finance.deposits > 0 && !finance.paid)
+            if (finance.received > 0)
               TextButton(
-                onPressed: _saving ? null : () => _editDeposit(finance),
-                child: const Text('Editar seña'),
+                onPressed: _saving ? null : () => _editRecordedPayment(finance),
+                child: const V370Text('Editar pago o seña'),
               ),
             CheckboxListTile(
-              title: const Text('Cobrado'),
-              subtitle: Text(
+              title: const V370Text('Cobrado'),
+              subtitle: V370Text(
                 agreed == null
                     ? 'Aceptá el presupuesto para confirmar el cobro.'
                     : 'Independiente del estado de entrega.',
@@ -1257,22 +1907,29 @@ class _OrderDetailsState extends State<_OrderDetails> {
                   ? null
                   : (value) => _setPaid(finance, value == true),
             ),
-            if (finance.deposits > 0 && !finance.paid)
+            if (finance.received > 0)
               TextButton(
-                onPressed: _saving ? null : () => _deleteDeposit(finance),
-                child: const Text('Eliminar seña'),
+                onPressed: _saving
+                    ? null
+                    : () => _deleteRecordedPayment(finance),
+                child: V370Text(
+                  'Eliminar pago o seña',
+                  style: TextStyle(
+                    color: v370UiColor(context, const Color(0xFFFF6675)),
+                  ),
+                ),
               ),
             if (canRecord && !finance.paid && finance.status == 'Retirado')
               TextButton(
                 onPressed: _saving
                     ? null
                     : () => _registerPayment(finance, forceDeposit: true),
-                child: const Text('Registrar seña'),
+                child: const V370Text('Registrar seña'),
               ),
             if (canRecord && !finance.paid)
               TextButton(
                 onPressed: _saving ? null : () => _registerPayment(finance),
-                child: Text(
+                child: V370Text(
                   finance.status == 'Retirado'
                       ? 'Registrar cobro'
                       : 'Registrar seña',
@@ -1291,28 +1948,31 @@ class _OrderDetailsState extends State<_OrderDetails> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
-        backgroundColor: const Color(0xff22272f),
+        backgroundColor: v370UiColor(context, const Color(0xff22272f)),
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
-          side: const BorderSide(color: Color(0xff454b55)),
+          side: BorderSide(
+            color: v370UiColor(context, const Color(0xff454b55)),
+          ),
         ),
-        title: Text(paid ? 'Confirmar cobro' : 'Desmarcar cobrado'),
-        content: Text(
+        title: V370Text(paid ? 'Confirmar cobro' : 'Desmarcar cobrado'),
+        content: V370Text(
           paid
               ? 'Total acordado: ${_money(agreed)}\n'
-                    'Cobro a registrar: ${_money(balance)}'
+                    'Cobro a registrar: ${_money(math.max(0, balance))}'
+                    '${balance < 0 ? '\nCobrado en exceso: ${_money(-balance)}' : ''}'
               : 'Se revierte el pago generado por esta casilla, si lo hubo. '
                     'Las señas y los cobros registrados por separado se conservan.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(false),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialog).pop(true),
-            child: Text(paid ? 'Marcar cobrado' : 'Desmarcar'),
+            child: V370Text(paid ? 'Marcar cobrado' : 'Desmarcar'),
           ),
         ],
       ),
@@ -1341,36 +2001,23 @@ class _OrderDetailsState extends State<_OrderDetails> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('No se pudo abrir la ficha del equipo.'),
+            content: V370Text('No se pudo abrir la ficha del equipo.'),
           ),
         );
       }
     }
   }
 
-  Future<void> _showHistory() async {
-    final code = widget.order['code'] as String;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => _StatusHistoryPage(
-          code: code,
-          model: widget.order['model'] as String,
-          status: _status,
-        ),
-      ),
-    );
-  }
-
   Future<void> _changeStatus() async {
     final nextStatus = await showDialog<String>(
       context: context,
       builder: (context) => SimpleDialog(
-        title: const Text('Cambiar estado'),
+        title: const V370Text('Cambiar estado'),
         children: [
           for (final status in _statuses)
             SimpleDialogOption(
               onPressed: () => Navigator.of(context).pop(status),
-              child: Text(status),
+              child: V370Text(_visibleOrderStatus(status)),
             ),
         ],
       ),
@@ -1380,20 +2027,26 @@ class _OrderDetailsState extends State<_OrderDetails> {
       return;
     }
 
+    String? reason;
+    if (nextStatus == 'Cancelado') {
+      reason = await _askCancellationReason(context);
+      if (!mounted || reason == null || _saving) return;
+    }
     setState(() => _saving = true);
     try {
       final db = await _openWorkshop();
-      await _saveOrderStatus(db, _code, nextStatus);
+      await _saveOrderStatus(db, _code, nextStatus, cancellationReason: reason);
       if (mounted) {
         setState(() {
           _status = nextStatus;
+          _detailHistory = _readStatusHistory(_code);
           _finance = _loadFinance();
         });
       }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar el estado.')),
+          const SnackBar(content: V370Text('No se pudo guardar el estado.')),
         );
       }
     } finally {
@@ -1401,11 +2054,125 @@ class _OrderDetailsState extends State<_OrderDetails> {
     }
   }
 
+  // Cada ExpansionTile conserva su propio estado: pueden quedar varias abiertas.
+  // Los widgets originales siguen montándose al expandir, sin alterar SQLite.
+  // Presentación del acordeón según el mockup 03. Las acciones internas
+  // y el comportamiento de expansión independiente permanecen intactos.
+  Widget _orderAccordion({
+    required String title,
+    required IconData icon,
+    String? subtitle,
+    required List<Widget> children,
+    String? attentionTarget,
+  }) {
+    final isTarget =
+        widget.attentionTarget != null &&
+        widget.attentionTarget == attentionTarget;
+    if (isTarget) _scrollToAttention();
+    final attentionColor = widget.attentionTarget == 'overdue'
+        ? v370UiColor(context, const Color(0xffff676f))
+        : v370UiColor(context, const Color(0xffeeb85d));
+    final accent = switch (title) {
+      'Cliente' ||
+      'Diagnóstico y reparación' ||
+      'Fotos y documentos' ||
+      'Tiempos registrados' => v370UiColor(context, const Color(0xffc778e9)),
+      _ => v370UiColor(context, const Color(0xff00d7e9)),
+    };
+    return Card(
+      key: isTarget ? _attentionSectionKey : null,
+      color: v370UiColor(context, const Color(0xff1b222a)),
+      margin: const EdgeInsets.only(bottom: 7),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(13),
+        side: BorderSide(
+          color: isTarget && _attentionHighlight
+              ? attentionColor
+              : v370UiColor(context, const Color(0xff35424d)),
+          width: isTarget && _attentionHighlight ? 2 : 0.8,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Theme(
+        data: Theme.of(context).copyWith(
+          dividerColor: Colors.transparent,
+          splashColor: const Color(0x2200d7e9),
+        ),
+        child: ExpansionTile(
+          key: PageStorageKey<String>('order_accordion_${_code}_$title'),
+          initiallyExpanded: isTarget,
+          tilePadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 1),
+          childrenPadding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+          leading: V370Icon(icon, color: accent, size: 23),
+          iconColor: v370UiColor(context, const Color(0xffe7edf2)),
+          collapsedIconColor: v370UiColor(context, const Color(0xffe7edf2)),
+          title: V370Text(
+            title,
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          subtitle: subtitle == null
+              ? null
+              : Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: v370UiColor(context, const Color(0xffbac6d1)),
+                  ),
+                ),
+          children: children,
+        ),
+      ),
+    );
+  }
+
+  String _visibleOrderStatus(String status) => switch (status) {
+    'Entregar' => 'Listo para entregar',
+    'Retirado' => 'Entregado',
+    _ => status,
+  };
+
+  Widget _detailTabButton(int index, String label) {
+    final selected = _detailTab == index;
+    return Expanded(
+      child: InkWell(
+        onTap: () => setState(() {
+          _detailTab = index;
+          if (index != 0) _detailHistory = _readStatusHistory(_code);
+        }),
+        child: Container(
+          height: 43,
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(
+                color: selected
+                    ? v370UiColor(context, const Color(0xff00d7e9))
+                    : Colors.transparent,
+                width: 3,
+              ),
+            ),
+          ),
+          alignment: Alignment.center,
+          child: V370Text(
+            label,
+            style: TextStyle(
+              color: selected
+                  ? v370UiColor(context, const Color(0xff00e2f0))
+                  : v370UiColor(context, const Color(0xffc2ccd4)),
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              fontSize: 13,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final order = widget.order;
-    final theme = Theme.of(context);
-
     return PopScope(
       canPop: !_saving,
       child: OrdenSocBackdrop(
@@ -1416,11 +2183,11 @@ class _OrderDetailsState extends State<_OrderDetails> {
             surfaceTintColor: Colors.transparent,
             elevation: 0,
             scrolledUnderElevation: 0,
-            title: Text('Orden ${order['code']}'),
+            title: V370Text('Orden ${order['code']}'),
             actions: [
-              SizedBox(width: MediaQuery.sizeOf(context).width * .22),
+              _OrderLabelButton(code: _code, compact: true, enabled: !_saving),
               IconButton(
-                tooltip: 'Eliminar orden',
+                tooltip: v370UiNullable('Eliminar orden'),
                 onPressed: _saving
                     ? null
                     : () => _deleteWorkshopRecord(
@@ -1428,101 +2195,480 @@ class _OrderDetailsState extends State<_OrderDetails> {
                         _DeleteTarget.order,
                         order['code']!,
                       ),
-                icon: const Icon(Icons.delete_outline),
+                icon: const V370Icon(
+                  Icons.delete_outline,
+                  color: Color(0xFFFF6675),
+                ),
               ),
             ],
           ),
-          body: ListView(
-            padding: const EdgeInsets.all(16),
+          body: Column(
             children: [
-              Wrap(
-                spacing: 12,
-                runSpacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Chip(label: Text(_status)),
-                  OutlinedButton(
-                    onPressed: _saving ? null : _changeStatus,
-                    child: Text(_saving ? 'Guardando…' : 'Cambiar estado'),
-                  ),
-                  TextButton(
-                    onPressed: _saving ? null : _showHistory,
-                    child: const Text('Ver historial'),
-                  ),
-                ],
-              ),
-              Card(
-                child: Column(
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 5),
+                child: Row(
                   children: [
-                    ListTile(
-                      title: const Text('Equipo'),
-                      subtitle: Text(order['model'] as String),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _saving ? null : _openOrderDevice,
-                    ),
-                    ListTile(
-                      title: const Text('Cliente'),
-                      subtitle: Text(order['customer'] as String),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _saving || order['customer_id'] is! int
-                          ? null
-                          : () => Navigator.of(context).push<void>(
-                              MaterialPageRoute<void>(
-                                builder: (_) =>
-                                    _CustomerDetails(customer: order),
-                              ),
-                            ),
-                    ),
-                    _CustomerPhoneTile(order: order),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 20),
-              Text('Reparación', style: theme.textTheme.titleLarge),
-              Card(
-                child: Column(
-                  children: [
-                    ListTile(
-                      title: const Text('Problema informado'),
-                      subtitle: Text(_reportedIssue),
-                      trailing: PopupMenuButton<String>(
-                        tooltip: 'Acciones del problema informado',
-                        enabled: !_saving,
-                        onSelected: (_) => _editReportedIssue(),
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(value: 'edit', child: Text('Editar')),
-                        ],
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 13,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: v370UiColor(
+                          context,
+                          _v370OrderStatusColor(_status),
+                        ).withValues(alpha: 0.17),
+                        border: Border.all(
+                          color: v370UiColor(
+                            context,
+                            _v370OrderStatusColor(_status),
+                          ),
+                          width: 1.2,
+                        ),
+                        borderRadius: BorderRadius.circular(24),
+                      ),
+                      child: V370Text(
+                        _visibleOrderStatus(_status),
+                        style: TextStyle(
+                          color: v370UiColor(
+                            context,
+                            _v370OrderStatusColor(_status),
+                          ),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
-                    _OrderFrpMethodTile(code: _code),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _saving ? null : _changeStatus,
+                        icon: const V370Icon(
+                          Icons.keyboard_arrow_down,
+                          size: 18,
+                        ),
+                        label: V370Text(
+                          _saving ? 'Guardando…' : 'Cambiar estado',
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: v370UiColor(
+                            context,
+                            const Color(0xffe8dfcd),
+                          ),
+                          backgroundColor: v370UiColor(
+                            context,
+                            const Color(0xff292825),
+                          ),
+                          side: BorderSide(
+                            color: v370UiColor(
+                              context,
+                              const Color(0xffe8dfcd),
+                            ),
+                          ),
+                          shape: const StadiumBorder(),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
-              _observationCard(work: true),
-              _observationCard(),
-              const SizedBox(height: 20),
-              Text('Presupuesto y cobro', style: theme.textTheme.titleLarge),
-              Card(
-                child: _OrderBudgetLink(
+              if (_status == 'Cancelado')
+                _CancellationInfoCard(
                   code: _code,
-                  onReturn: () => setState(() { _finance = _loadFinance(); }),
+                  onChanged: () {
+                    if (mounted)
+                      setState(
+                        () => _detailHistory = _readStatusHistory(_code),
+                      );
+                  },
+                ),
+              if (_detailTab == 1)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 4,
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: v370UiColor(context, const Color(0xff1b222a)),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: v370UiColor(context, const Color(0xff35424d)),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const V370Icon(
+                          Icons.smartphone_outlined,
+                          color: Color(0xff57d7f5),
+                          size: 30,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                order['model']?.toString() ??
+                                    v370UiLabel('Equipo'),
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.bold,
+                                  color: v370UiColor(context, Colors.white),
+                                ),
+                              ),
+                              Text(
+                                '${order['customer'] ?? ''}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: v370UiColor(context, Colors.white),
+                                ),
+                              ),
+                              Text(
+                                order['customer_phone']?.toString() ??
+                                    v370UiLabel('Sin teléfono'),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: v370UiColor(context, Colors.white),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              V370Text(
+                                'Ingreso',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: v370UiColor(
+                                    context,
+                                    const Color(0xffb9c5d2),
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                '${order['received_at'] is int ? _planningDisplayDate(order['received_at'] as int) : 'Sin registrar'}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: v370UiColor(context, Colors.white),
+                                ),
+                              ),
+                              V370Text(
+                                'Servicio',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: v370UiColor(
+                                    context,
+                                    const Color(0xffb9c5d2),
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                _reportedIssue,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: v370UiColor(context, Colors.white),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: [
+                    _detailTabButton(0, 'Resumen'),
+                    _detailTabButton(1, 'Tiempos'),
+                    _detailTabButton(2, 'Historial'),
+                  ],
                 ),
               ),
-              _financeCard(),
-              const SizedBox(height: 20),
-              Text('Entrega', style: theme.textTheme.titleLarge),
-              Card(child: _PickupDateTile(order: order)),
-              const SizedBox(height: 20),
-              Text('Recepción', style: theme.textTheme.titleLarge),
-              _OrderReceptionCard(code: _code),
-              const SizedBox(height: 20),
-              Text('Fotos y documentos', style: theme.textTheme.titleLarge),
-              _WorkshopPdfButton(code: _code),
-              _OrderPhotos(code: _code),
+              Expanded(
+                child: _detailTab == 0
+                    ? ListView(
+                        padding: const EdgeInsets.all(16),
+                        children: [
+                          _orderAccordion(
+                            title: 'Cliente',
+                            attentionTarget: 'contact',
+                            subtitle: order['customer'] as String,
+                            icon: Icons.person_outline,
+                            children: [
+                              ListTile(
+                                title: const V370Text('Ficha del cliente'),
+                                subtitle: Text(order['customer'] as String),
+                                trailing: const V370Icon(Icons.chevron_right),
+                                onTap: _saving || order['customer_id'] is! int
+                                    ? null
+                                    : () => Navigator.of(context).push<void>(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) =>
+                                              _CustomerDetails(customer: order),
+                                        ),
+                                      ),
+                              ),
+                              _CustomerPhoneTile(order: order),
+                            ],
+                          ),
+                          _orderAccordion(
+                            title: 'Equipo',
+                            subtitle: order['model'] as String,
+                            icon: Icons.smartphone_outlined,
+                            children: [
+                              ListTile(
+                                title: const V370Text('Datos del equipo'),
+                                subtitle: Text(order['model'] as String),
+                                trailing: const V370Icon(Icons.chevron_right),
+                                onTap: _saving ? null : _openOrderDevice,
+                              ),
+                            ],
+                          ),
+                          _orderAccordion(
+                            title: 'Diagnóstico y reparación',
+                            subtitle: _reportedIssue,
+                            icon: Icons.build_outlined,
+                            children: [
+                              ListTile(
+                                title: const V370Text('Problema informado'),
+                                subtitle: Text(_reportedIssue),
+                                trailing: PopupMenuButton<String>(
+                                  tooltip: v370UiNullable(
+                                    'Acciones del problema informado',
+                                  ),
+                                  enabled: !_saving,
+                                  onSelected: (_) => _editReportedIssue(),
+                                  itemBuilder: (_) => const [
+                                    PopupMenuItem(
+                                      value: 'edit',
+                                      child: V370Text('Editar'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              _OrderFrpMethodTile(code: _code),
+                              _observationCard(work: true),
+                              _OrderPartsPanel(
+                                code: _code,
+                                onChanged: () => setState(() {
+                                  _finance = _loadFinance();
+                                }),
+                              ),
+                              _observationCard(),
+                            ],
+                          ),
+                          _orderAccordion(
+                            title: 'Presupuesto y pagos',
+                            icon: Icons.receipt_long_outlined,
+                            children: [
+                              _OrderBudgetLink(
+                                code: _code,
+                                onReturn: () => setState(() {
+                                  _finance = _loadFinance();
+                                }),
+                              ),
+                              _financeCard(),
+                            ],
+                          ),
+                          _orderAccordion(
+                            title: 'Entrega',
+                            attentionTarget: widget.attentionTarget == 'overdue'
+                                ? 'overdue'
+                                : 'pickup',
+                            icon: Icons.event_available_outlined,
+                            children: [
+                              _PickupDateTile(order: order),
+                              _PhysicalReturnTile(code: _code),
+                            ],
+                          ),
+                          _orderAccordion(
+                            title: 'Recepción',
+                            icon: Icons.inventory_2_outlined,
+                            children: [_OrderReceptionCard(code: _code)],
+                          ),
+                          _orderAccordion(
+                            title: 'Fotos y documentos',
+                            icon: Icons.photo_library_outlined,
+                            children: [
+                              _WorkshopPdfButton(code: _code),
+                              _OrderLabelButton(code: _code),
+                              _OrderPhotos(code: _code),
+                            ],
+                          ),
+                        ],
+                      )
+                    : _detailTimeline(),
+              ),
             ],
           ),
         ),
       ),
+    );
+  }
+
+  String _elapsedLabel(int milliseconds) {
+    final duration = Duration(milliseconds: milliseconds);
+    final days = duration.inDays;
+    final hours = duration.inHours.remainder(24);
+    final minutes = duration.inMinutes.remainder(60);
+    if (days > 0) return '${days} d ${hours} h';
+    if (duration.inHours > 0) return '${duration.inHours} h ${minutes} min';
+    return '${duration.inMinutes} min';
+  }
+
+  Widget _detailTimeline() {
+    return FutureBuilder<List<Map<String, Object?>>>(
+      future: _detailHistory,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(
+            child: TextButton(
+              onPressed: () => setState(() {
+                _detailHistory = _readStatusHistory(_code);
+              }),
+              child: const V370Text('No se pudo cargar. Reintentar'),
+            ),
+          );
+        }
+        if (!snapshot.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final history = snapshot.data!;
+        final chronological = history.reversed.toList();
+        if (_detailTab == 2) {
+          return ListView.builder(
+            padding: const EdgeInsets.all(16),
+            itemCount: history.length + 1,
+            itemBuilder: (context, index) {
+              if (index == 0) return _OrderPartHistory(code: _code);
+              final entry = history[index - 1];
+              final date = DateTime.fromMillisecondsSinceEpoch(
+                entry['changed_at'] as int,
+              );
+              final localizations = MaterialLocalizations.of(context);
+              return Card(
+                child: ListTile(
+                  leading: const V370Icon(
+                    Icons.history,
+                    color: Color(0xff00cfe6),
+                  ),
+                  title: Text(
+                    '${entry['previous_status']} → ${entry['new_status']}',
+                  ),
+                  subtitle: Text(
+                    '${localizations.formatShortDate(date)} · ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(date), alwaysUse24HourFormat: true)}${_cancellationHistoryLabel(entry)}',
+                  ),
+                ),
+              );
+            },
+          );
+        }
+        final durations = <String, int>{};
+        final now = DateTime.now().millisecondsSinceEpoch;
+        for (var i = 0; i < chronological.length; i++) {
+          final event = chronological[i];
+          final start = event['changed_at'] as int;
+          final end = i + 1 < chronological.length
+              ? chronological[i + 1]['changed_at'] as int
+              : now;
+          if (end < start) continue;
+          final status = _normalizarEstadoOrden(event['new_status'] as String);
+          // Retirado es un estado terminal: conserva su evento en Historial,
+          // pero no acumula tiempo de trabajo después de la entrega.
+          // Si la orden se reabre, el estado siguiente vuelve a contabilizarse.
+          if (status == 'Retirado' || status == 'Cancelado') continue;
+          durations[status] = (durations[status] ?? 0) + end - start;
+        }
+        return ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            _orderAccordion(
+              title: 'Planificación y seguimiento',
+              icon: Icons.calendar_month_outlined,
+              children: [_PlanningPanel(code: _code, status: _status)],
+            ),
+            _orderAccordion(
+              title: 'Tiempos registrados',
+              icon: Icons.schedule_outlined,
+              subtitle: durations.isEmpty
+                  ? 'Sin registros'
+                  : 'Total: ${_elapsedLabel(durations.values.fold<int>(0, (a, b) => a + b))}',
+              children: [
+                const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: V370Text(
+                    'Tiempos transcurridos por estado desde el primer cambio registrado. Incluyen esperas; no equivalen a trabajo efectivo.',
+                  ),
+                ),
+                if (durations.isEmpty)
+                  const ListTile(
+                    title: V370Text('Todavía no hay tiempos registrados.'),
+                  ),
+                if (durations.isNotEmpty)
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final total = durations.values.fold<int>(
+                        0,
+                        (a, b) => a + b,
+                      );
+                      final width = constraints.maxWidth >= 260
+                          ? (constraints.maxWidth - 8) / 2
+                          : constraints.maxWidth;
+                      return Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final status in _statuses)
+                            if (durations.containsKey(status))
+                              SizedBox(
+                                width: width,
+                                child: _CompactTimeCard(
+                                  status: status,
+                                  duration: _elapsedLabel(durations[status]!),
+                                  fraction: total == 0
+                                      ? 0.0
+                                      : durations[status]! / total,
+                                ),
+                              ),
+                        ],
+                      );
+                    },
+                  ),
+                if (durations.isNotEmpty)
+                  ListTile(
+                    leading: const V370Icon(
+                      Icons.bar_chart,
+                      color: Color(0xff00d7e9),
+                    ),
+                    title: const V370Text('Total acumulado'),
+                    trailing: V370Text(
+                      _elapsedLabel(
+                        durations.values.fold<int>(0, (a, b) => a + b),
+                      ),
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: V370Text(
+                    'Los períodos en Cancelado y Entregado no se incluyen en este total.',
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -1546,8 +2692,9 @@ Future<void> _createStatusHistory(Database db) async {
 Future<void> _saveOrderStatus(
   Database db,
   String code,
-  String nextStatus,
-) async {
+  String nextStatus, {
+  String? cancellationReason,
+}) async {
   await db.transaction((txn) async {
     final orders = await txn.query(
       'work_orders',
@@ -1562,9 +2709,20 @@ Future<void> _saveOrderStatus(
     if (_normalizarEstadoOrden(previousStatus) == nextStatus) return;
 
     final now = DateTime.now().millisecondsSinceEpoch;
+    if (nextStatus == 'Cancelado' &&
+        (cancellationReason?.trim().isEmpty ?? true)) {
+      throw StateError('La cancelación requiere un motivo.');
+    }
     await txn.update(
       'work_orders',
-      {'status': nextStatus, 'customer_notified_at': null},
+      {
+        'status': nextStatus,
+        'customer_notified_at': null,
+        if (nextStatus == 'Cancelado') ...{
+          'cancellation_reason': cancellationReason!.trim(),
+          'cancelled_at': now,
+        },
+      },
       where: 'id = ?',
       whereArgs: [order['id']],
     );
@@ -1573,15 +2731,20 @@ Future<void> _saveOrderStatus(
       'previous_status': previousStatus,
       'new_status': nextStatus,
       'changed_at': now,
+      if (nextStatus == 'Cancelado')
+        'cancellation_log': jsonEncode([
+          {'reason': cancellationReason!.trim(), 'at': now},
+        ]),
     });
   });
+  v370SyncWorkshopReminders();
 }
 
 Future<List<Map<String, Object?>>> _readStatusHistory(String code) async {
   final db = await _openWorkshop();
   return db.rawQuery(
     '''
-    SELECT h.previous_status, h.new_status, h.changed_at
+    SELECT h.previous_status, h.new_status, h.changed_at, h.cancellation_log
     FROM order_status_history h
     JOIN work_orders o ON o.id = h.order_id
     WHERE o.code = ?
@@ -1611,8 +2774,9 @@ class _StatusHistoryPageState extends State<_StatusHistoryPage> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
         title: Text('Historial · ${widget.code}'),
         showSectionMenu: false,
@@ -1621,7 +2785,9 @@ class _StatusHistoryPageState extends State<_StatusHistoryPage> {
         future: _history,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
-            return const Center(child: Text('No se pudo leer el historial.'));
+            return const Center(
+              child: V370Text('No se pudo leer el historial.'),
+            );
           }
           final entries = snapshot.data;
           if (entries == null) {
@@ -1637,7 +2803,7 @@ class _StatusHistoryPageState extends State<_StatusHistoryPage> {
                   padding: const EdgeInsets.only(bottom: 12),
                   child: Card(
                     child: ListTile(
-                      leading: const Icon(Icons.phone_android),
+                      leading: const V370Icon(Icons.phone_android),
                       title: Text(widget.model),
                       subtitle: Padding(
                         padding: const EdgeInsets.only(top: 6),
@@ -1652,7 +2818,7 @@ class _StatusHistoryPageState extends State<_StatusHistoryPage> {
               }
               if (entries.isEmpty) {
                 return const ListTile(
-                  title: Text('Todavía no hay cambios registrados.'),
+                  title: V370Text('Todavía no hay cambios registrados.'),
                 );
               }
               final entry = entries[index - 1];
@@ -1666,8 +2832,8 @@ class _StatusHistoryPageState extends State<_StatusHistoryPage> {
               );
 
               final accent = index == 1
-                  ? const Color(0xff10d9ef)
-                  : const Color(0xffdba8ed);
+                  ? v370UiColor(context, const Color(0xff10d9ef))
+                  : v370UiColor(context, const Color(0xffdba8ed));
               return IntrinsicHeight(
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1686,7 +2852,7 @@ class _StatusHistoryPageState extends State<_StatusHistoryPage> {
                             ),
                           Positioned(
                             top: 15,
-                            child: Icon(
+                            child: V370Icon(
                               Icons.radio_button_checked,
                               size: 14,
                               color: accent,
@@ -1700,11 +2866,13 @@ class _StatusHistoryPageState extends State<_StatusHistoryPage> {
                         padding: const EdgeInsets.only(bottom: 8),
                         child: Card(
                           child: ListTile(
-                            leading: Icon(Icons.swap_horiz, color: accent),
+                            leading: V370Icon(Icons.swap_horiz, color: accent),
                             title: Text(
                               '${entry['previous_status']} → ${entry['new_status']}',
                             ),
-                            subtitle: Text('$day · $time'),
+                            subtitle: Text(
+                              '$day · $time${_cancellationHistoryLabel(entry)}',
+                            ),
                           ),
                         ),
                       ),
@@ -1741,11 +2909,12 @@ class WorkshopAgendaLink extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Card(
       child: ListTile(
-        leading: const Icon(Icons.calendar_today_outlined),
-        title: const Text('Agenda'),
-        trailing: const Icon(Icons.chevron_right),
+        leading: const V370Icon(Icons.calendar_today_outlined),
+        title: const V370Text('Agenda'),
+        trailing: const V370Icon(Icons.chevron_right),
         onTap: () => Navigator.of(context).push(
           MaterialPageRoute<void>(builder: (_) => const _WorkshopAgendaPage()),
         ),
@@ -1759,10 +2928,11 @@ class _WorkshopAgendaPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
-        title: const Text('Agenda'),
+        title: const V370Text('Agenda'),
         showSectionMenu: false,
       ),
       body: const WorkshopInicio(agendaOnly: true),
@@ -1788,6 +2958,7 @@ class _PickupDateTile extends StatefulWidget {
 
 class _PickupDateTileState extends State<_PickupDateTile> {
   late String? _date = widget.order['pickup_date'] as String?;
+  late int? _minutes = widget.order['pickup_minutes'] as int?;
   bool _saving = false;
 
   Future<void> _choose() async {
@@ -1806,11 +2977,54 @@ class _PickupDateTileState extends State<_PickupDateTile> {
     );
 
     if (mounted && selected != null) {
-      await _save(_pickupDayKey(selected));
+      final useTime = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const V370Text('Horario pactado'),
+          content: const V370Text(
+            '¿Querés establecer una hora para el retiro?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const V370Text('Cancelar'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const V370Text('Sin horario'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const V370Text('Elegir horario'),
+            ),
+          ],
+        ),
+      );
+
+      if (!mounted || useTime == null) return;
+
+      int? minutes;
+
+      if (useTime) {
+        final previous = _minutes;
+
+        final time = await showTimePicker(
+          context: context,
+          initialTime: previous == null
+              ? TimeOfDay.now()
+              : TimeOfDay(hour: previous ~/ 60, minute: previous % 60),
+        );
+
+        if (!mounted || time == null) return;
+
+        minutes = time.hour * 60 + time.minute;
+      }
+
+      await _save(_pickupDayKey(selected), minutes: minutes);
     }
   }
 
-  Future<void> _save(String? date) async {
+  Future<void> _save(String? date, {int? minutes}) async {
     if (_saving) return;
     setState(() => _saving = true);
 
@@ -1818,18 +3032,24 @@ class _PickupDateTileState extends State<_PickupDateTile> {
       final db = await _openWorkshop();
       final updated = await db.update(
         'work_orders',
-        {'pickup_date': date},
+        {'pickup_date': date, 'pickup_minutes': date == null ? null : minutes},
         where: 'code = ?',
         whereArgs: [widget.order['code']],
       );
 
       if (updated != 1) throw StateError('Orden no encontrada.');
-      if (mounted) setState(() => _date = date);
+      if (mounted) {
+        setState(() {
+          _date = date;
+          _minutes = date == null ? null : minutes;
+        });
+      }
+      v370SyncWorkshopReminders();
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('No se pudo guardar la fecha de retiro.'),
+            content: V370Text('No se pudo guardar la fecha de retiro.'),
           ),
         );
       }
@@ -1840,24 +3060,26 @@ class _PickupDateTileState extends State<_PickupDateTile> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final date = DateTime.tryParse(_date ?? '');
 
     return PopScope(
       canPop: !_saving,
       child: ListTile(
-        title: const Text('Retiro pactado'),
-        subtitle: Text(
+        title: const V370Text('Retiro pactado'),
+        subtitle: V370Text(
           date == null
               ? 'Sin fecha'
-              : MaterialLocalizations.of(context).formatShortDate(date),
+              : '${MaterialLocalizations.of(context).formatShortDate(date)}'
+                    '${_minutes == null ? '' : ' · ${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay(hour: _minutes! ~/ 60, minute: _minutes! % 60))}'}',
         ),
         onTap: _saving ? null : _choose,
         trailing: date == null
-            ? const Icon(Icons.event_outlined)
+            ? const V370Icon(Icons.event_outlined)
             : IconButton(
-                tooltip: 'Quitar fecha',
+                tooltip: v370UiNullable('Quitar fecha'),
                 onPressed: _saving ? null : () => _save(null),
-                icon: const Icon(Icons.event_busy_outlined),
+                icon: const V370Icon(Icons.event_busy_outlined),
               ),
       ),
     );
@@ -1881,7 +3103,7 @@ Future<void> _openDialer(BuildContext context, String phone) async {
 
   if (!context.mounted) return;
   ScaffoldMessenger.of(context).showSnackBar(
-    const SnackBar(content: Text('No se pudo abrir el marcador.')),
+    const SnackBar(content: V370Text('No se pudo abrir el marcador.')),
   );
 }
 
@@ -1903,21 +3125,23 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
     final value = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Teléfono del cliente'),
+        title: const V370Text('Teléfono del cliente'),
         content: TextFormField(
           initialValue: input,
           keyboardType: TextInputType.phone,
-          decoration: const InputDecoration(labelText: 'Número de teléfono'),
+          decoration: InputDecoration(
+            labelText: v370UiNullable('Número de teléfono'),
+          ),
           onChanged: (text) => input = text,
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialogContext).pop(input),
-            child: const Text('Guardar'),
+            child: const V370Text('Guardar'),
           ),
         ],
       ),
@@ -1928,7 +3152,9 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
     if (normalized.isNotEmpty &&
         !RegExp(r'^\+?[0-9]{6,15}$').hasMatch(normalized)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Ingresá un número de teléfono válido.')),
+        const SnackBar(
+          content: V370Text('Ingresá un número de teléfono válido.'),
+        ),
       );
       return;
     }
@@ -1938,14 +3164,29 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
     try {
       final db = await _openWorkshop();
       if (phone != null) {
-        final others = await db.query('customers',
-            columns: ['id', 'phone'],
-            where: 'id != ?', whereArgs: [widget.order['customer_id']]);
+        final others = await db.query(
+          'customers',
+          columns: ['id', 'phone'],
+          where: 'id != ?',
+          whereArgs: [widget.order['customer_id']],
+        );
         final digits = phone.replaceAll(RegExp(r'[^0-9]'), '');
-        if (others.any((row) =>
-            (row['phone'] ?? '').toString().replaceAll(RegExp(r'[^0-9]'), '') == digits)) {
-          if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Ese teléfono ya pertenece a otro cliente. Revisá la ficha existente.')));
+        if (others.any(
+          (row) =>
+              (row['phone'] ?? '').toString().replaceAll(
+                RegExp(r'[^0-9]'),
+                '',
+              ) ==
+              digits,
+        )) {
+          if (mounted)
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: V370Text(
+                  'Ese teléfono ya pertenece a otro cliente. Revisá la ficha existente.',
+                ),
+              ),
+            );
           return;
         }
       }
@@ -1960,7 +3201,7 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar el teléfono.')),
+          const SnackBar(content: V370Text('No se pudo guardar el teléfono.')),
         );
       }
     } finally {
@@ -1981,23 +3222,24 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
       // Se informa el fallo debajo.
     }
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('No se pudo abrir WhatsApp.')));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: V370Text('No se pudo abrir WhatsApp.')),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final phone = (_phone ?? '').replaceAll(RegExp(r'[\s().-]'), '');
     final canWhatsApp = RegExp(r'^\+[1-9][0-9]{5,14}$').hasMatch(phone);
 
     return PopScope(
       canPop: !_saving,
       child: ListTile(
-        title: const Text('Teléfono del cliente'),
-        subtitle: Text(_phone ?? 'Sin teléfono registrado'),
+        title: const V370Text('Teléfono del cliente'),
+        subtitle: Text(_phone ?? v370UiLabel('Sin teléfono registrado')),
         trailing: PopupMenuButton<String>(
-          tooltip: 'Acciones del teléfono',
+          tooltip: v370UiNullable('Acciones del teléfono'),
           enabled: !_saving,
           onSelected: (action) async {
             switch (action) {
@@ -2013,8 +3255,11 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
             if (canWhatsApp)
               const PopupMenuItem(value: 'whatsapp', child: Text('WhatsApp')),
             if (phone.isNotEmpty)
-              const PopupMenuItem(value: 'call', child: Text('Llamar')),
-            const PopupMenuItem(value: 'edit', child: Text('Editar número')),
+              const PopupMenuItem(value: 'call', child: V370Text('Llamar')),
+            const PopupMenuItem(
+              value: 'edit',
+              child: V370Text('Editar número'),
+            ),
           ],
         ),
         onTap: _saving
@@ -2025,7 +3270,7 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
                 await Clipboard.setData(ClipboardData(text: _phone!.trim()));
                 if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Teléfono copiado.')),
+                  const SnackBar(content: V370Text('Teléfono copiado.')),
                 );
               },
       ),
@@ -2072,7 +3317,7 @@ class _CustomerDetailsState extends State<_CustomerDetails> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar el nombre.')),
+          const SnackBar(content: V370Text('No se pudo guardar el nombre.')),
         );
       }
     } finally {
@@ -2113,26 +3358,30 @@ class _CustomerDetailsState extends State<_CustomerDetails> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final heading = Theme.of(context).textTheme.titleLarge;
 
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
         title: Text(_customerName),
         actions: [
           IconButton(
-            tooltip: 'Editar nombre',
+            tooltip: v370UiNullable('Editar nombre'),
             onPressed: _savingName ? null : _editCustomerName,
-            icon: const Icon(Icons.edit_outlined),
+            icon: const V370Icon(Icons.edit_outlined),
           ),
           IconButton(
-            tooltip: 'Eliminar cliente',
+            tooltip: v370UiNullable('Eliminar cliente'),
             onPressed: () => _deleteWorkshopRecord(
               context,
               _DeleteTarget.customer,
               widget.customer['customer_id']!,
             ),
-            icon: const Icon(Icons.delete_outline),
+            icon: const V370Icon(
+              Icons.delete_outline,
+              color: Color(0xFFFF6675),
+            ),
           ),
         ],
       ),
@@ -2146,7 +3395,7 @@ class _CustomerDetailsState extends State<_CustomerDetails> {
             return Center(
               child: OutlinedButton(
                 onPressed: _reload,
-                child: const Text('No se pudo cargar la ficha. Reintentar'),
+                child: const V370Text('No se pudo cargar la ficha. Reintentar'),
               ),
             );
           }
@@ -2169,25 +3418,25 @@ class _CustomerDetailsState extends State<_CustomerDetails> {
                 customerId: widget.customer['customer_id'] as int,
               ),
               const SizedBox(height: 16),
-              Text('Equipos', style: heading),
+              V370Text('Equipos', style: heading),
               Align(
                 alignment: Alignment.centerLeft,
                 child: TextButton.icon(
                   onPressed: _addDevice,
-                  icon: const Icon(Icons.add),
-                  label: const Text('Agregar equipo'),
+                  icon: const V370Icon(Icons.add),
+                  label: const V370Text('Agregar equipo'),
                 ),
               ),
               if (records.devices.isEmpty)
-                const ListTile(title: Text('Sin equipos registrados')),
+                const ListTile(title: V370Text('Sin equipos registrados')),
               for (final device in records.devices)
                 Card(
                   child: ListTile(
-                    leading: const Icon(Icons.phone_android),
+                    leading: const V370Icon(Icons.phone_android),
                     title: Text(_deviceLabel(device)),
                     onTap: () => _showDevice(device),
                     trailing: PopupMenuButton<String>(
-                      tooltip: 'Opciones del equipo',
+                      tooltip: v370UiNullable('Opciones del equipo'),
                       onSelected: (action) async {
                         if (action == 'orden') {
                           await _addOrder(device);
@@ -2202,34 +3451,42 @@ class _CustomerDetailsState extends State<_CustomerDetails> {
                           );
                         }
                       },
-                      itemBuilder: (_) => const [
+                      itemBuilder: (_) => [
                         PopupMenuItem(
                           value: 'editar',
-                          child: Text('Editar equipo'),
+                          child: V370Text('Editar equipo'),
                         ),
                         PopupMenuItem(
                           value: 'orden',
-                          child: Text('Nueva orden'),
+                          child: V370Text('Nueva orden'),
                         ),
                         PopupMenuItem(
                           value: 'eliminar',
-                          child: Text('Eliminar equipo'),
+                          child: V370Text(
+                            'Eliminar equipo',
+                            style: TextStyle(
+                              color: v370UiColor(
+                                context,
+                                const Color(0xFFFF6675),
+                              ),
+                            ),
+                          ),
                         ),
                       ],
                     ),
                   ),
                 ),
               const SizedBox(height: 20),
-              Text('Órdenes', style: heading),
+              V370Text('Órdenes', style: heading),
               if (records.orders.isEmpty)
-                const ListTile(title: Text('Sin órdenes registradas')),
+                const ListTile(title: V370Text('Sin órdenes registradas')),
               for (final order in records.orders)
                 Card(
                   child: ListTile(
-                    leading: const Icon(Icons.receipt_long_outlined),
+                    leading: const V370Icon(Icons.receipt_long_outlined),
                     title: Text('${order['code']} · ${order['model']}'),
-                    subtitle: Text(order['status'] as String),
-                    trailing: const Icon(Icons.chevron_right),
+                    subtitle: V370Text(order['status'] as String),
+                    trailing: const V370Icon(Icons.chevron_right),
                     onTap: () async {
                       final currentOrders = await _readOrders().catchError(
                         (Object error) => <Map<String, Object?>>[],
@@ -2241,7 +3498,7 @@ class _CustomerDetailsState extends State<_CustomerDetails> {
                       if (current == null) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
-                            content: Text('No se pudo abrir la orden.'),
+                            content: V370Text('No se pudo abrir la orden.'),
                           ),
                         );
                         return;
@@ -2302,22 +3559,36 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
   String _duplicatePhone(Object? value) =>
       (value ?? '').toString().replaceAll(RegExp(r'[^0-9]'), '');
 
-  Future<bool> _showExistingCustomers(Database db, String phone, String email) async {
-    final rows = await db.query('customers',
-        columns: ['id', 'name', 'phone', 'email'],
-        orderBy: 'name COLLATE NOCASE');
+  Future<bool> _showExistingCustomers(
+    Database db,
+    String phone,
+    String email,
+  ) async {
+    final rows = await db.query(
+      'customers',
+      columns: ['id', 'name', 'phone', 'email'],
+      orderBy: 'name COLLATE NOCASE',
+    );
     final normalizedPhone = _duplicatePhone(phone);
     final normalizedEmail = email.trim().toLowerCase();
     final matches = <({Map<String, Object?> row, String reason})>[];
     for (final row in rows) {
-      final samePhone = normalizedPhone.isNotEmpty &&
+      final samePhone =
+          normalizedPhone.isNotEmpty &&
           _duplicatePhone(row['phone']) == normalizedPhone;
-      final sameEmail = normalizedEmail.isNotEmpty &&
-          (row['email'] ?? '').toString().trim().toLowerCase() == normalizedEmail;
+      final sameEmail =
+          normalizedEmail.isNotEmpty &&
+          (row['email'] ?? '').toString().trim().toLowerCase() ==
+              normalizedEmail;
       if (samePhone || sameEmail) {
-        matches.add((row: row, reason: samePhone && sameEmail
-            ? 'Coinciden teléfono y correo'
-            : samePhone ? 'Coincide el teléfono' : 'Coincide el correo'));
+        matches.add((
+          row: row,
+          reason: samePhone && sameEmail
+              ? 'Coinciden teléfono y correo'
+              : samePhone
+              ? 'Coincide el teléfono'
+              : 'Coincide el correo',
+        ));
       }
     }
     if (matches.isEmpty) return false;
@@ -2326,35 +3597,48 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         scrollable: true,
-        title: const Text('Cliente ya registrado'),
+        title: const V370Text('Cliente ya registrado'),
         content: SizedBox(
           width: 420,
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            const Text('El teléfono o correo ya pertenece a otra ficha. '
-                'No se creará un duplicado. Abrí la ficha para revisarla o actualizarla.'),
-            const SizedBox(height: 12),
-            for (final match in matches.take(10))
-              ListTile(
-                title: Text((match.row['name'] ?? '').toString()),
-                subtitle: Text('${match.reason}\n${match.row['phone'] ?? ''}'),
-                isThreeLine: true,
-                trailing: const Icon(Icons.open_in_new),
-                onTap: () async {
-                  await Navigator.of(dialogContext).push<void>(
-                    MaterialPageRoute<void>(builder: (_) => _CustomerDetails(customer: {
-                      'customer_id': match.row['id'],
-                      'customer': match.row['name'],
-                      'customer_phone': match.row['phone'],
-                    })),
-                  );
-                },
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const V370Text(
+                'El teléfono o correo ya pertenece a otra ficha. '
+                'No se creará un duplicado. Abrí la ficha para revisarla o actualizarla.',
               ),
-          ]),
+              const SizedBox(height: 12),
+              for (final match in matches.take(10))
+                ListTile(
+                  title: Text((match.row['name'] ?? '').toString()),
+                  subtitle: Text(
+                    '${match.reason}\n${match.row['phone'] ?? ''}',
+                  ),
+                  isThreeLine: true,
+                  trailing: const V370Icon(Icons.open_in_new),
+                  onTap: () async {
+                    await Navigator.of(dialogContext).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => _CustomerDetails(
+                          customer: {
+                            'customer_id': match.row['id'],
+                            'customer': match.row['name'],
+                            'customer_phone': match.row['phone'],
+                          },
+                        ),
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
         ),
-        actions: [TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(),
-          child: const Text('Volver al formulario'),
-        )],
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const V370Text('Volver al formulario'),
+          ),
+        ],
       ),
     );
     return true;
@@ -2371,7 +3655,11 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
 
     try {
       final db = await _openWorkshop();
-      final duplicate = await _showExistingCustomers(db, phone, _emailInput.text);
+      final duplicate = await _showExistingCustomers(
+        db,
+        phone,
+        _emailInput.text,
+      );
       if (!mounted) return;
       if (duplicate) {
         setState(() => _saving = false);
@@ -2380,7 +3668,9 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
       final customer = <String, Object?>{
         'name': name,
         'phone': phone.isEmpty ? null : phone,
-        'email': _emailInput.text.trim().isEmpty ? null : _emailInput.text.trim().toLowerCase(),
+        'email': _emailInput.text.trim().isEmpty
+            ? null
+            : _emailInput.text.trim().toLowerCase(),
         'address': _address.isEmpty ? null : _address,
         'sync_uid': V370CustomerUid.newUid(),
       };
@@ -2403,17 +3693,20 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return PopScope(
       canPop: !_saving,
       child: AlertDialog(
         scrollable: true,
-        backgroundColor: const Color(0xff22272f),
+        backgroundColor: v370UiColor(context, const Color(0xff22272f)),
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
-          side: const BorderSide(color: Color(0xff454b55)),
+          side: BorderSide(
+            color: v370UiColor(context, const Color(0xff454b55)),
+          ),
         ),
-        title: const Text('Nuevo cliente'),
+        title: const V370Text('Nuevo cliente'),
         content: Form(
           key: _form,
           child: Column(
@@ -2423,19 +3716,20 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
                 controller: _name,
                 enabled: !_saving,
                 textCapitalization: TextCapitalization.words,
-                decoration: const InputDecoration(
-                  labelText: 'Nombre',
+                decoration: InputDecoration(
+                  labelText: v370UiNullable('Nombre'),
                   border: OutlineInputBorder(),
                 ),
-                validator: (value) =>
-                    (value ?? '').trim().isEmpty ? 'Ingresá el nombre.' : null,
+                validator: (value) => (value ?? '').trim().isEmpty
+                    ? v370UiLabel('Ingresá el nombre.')
+                    : null,
               ),
               TextFormField(
                 controller: _phone,
                 enabled: !_saving,
                 keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(
-                  labelText: 'Teléfono opcional',
+                decoration: InputDecoration(
+                  labelText: v370UiNullable('Teléfono opcional'),
                   border: OutlineInputBorder(),
                 ),
                 validator: (_) {
@@ -2444,7 +3738,7 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
                       RegExp(r'^\+?[0-9]{6,15}$').hasMatch(phone)) {
                     return null;
                   }
-                  return 'Ingresá un teléfono válido.';
+                  return v370UiLabel('Ingresá un teléfono válido.');
                 },
               ),
               TextFormField(
@@ -2452,8 +3746,8 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
                 enabled: !_saving,
                 keyboardType: TextInputType.emailAddress,
                 autocorrect: false,
-                decoration: const InputDecoration(
-                  labelText: 'Correo electrónico opcional',
+                decoration: InputDecoration(
+                  labelText: v370UiNullable('Correo electrónico opcional'),
                   border: OutlineInputBorder(),
                 ),
                 validator: (value) {
@@ -2462,30 +3756,30 @@ class _NewCustomerDialogState extends State<_NewCustomerDialog> {
                       RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email)) {
                     return null;
                   }
-                  return 'Ingresá un correo válido.';
+                  return v370UiLabel('Ingresá un correo válido.');
                 },
               ),
               TextFormField(
                 enabled: !_saving,
                 keyboardType: TextInputType.streetAddress,
-                decoration: const InputDecoration(
-                  labelText: 'Dirección',
+                decoration: InputDecoration(
+                  labelText: v370UiNullable('Dirección'),
                   border: OutlineInputBorder(),
                 ),
                 onChanged: (value) => _address = value.trim(),
               ),
-              if (_error != null) Text(_error!),
+              if (_error != null) V370Text(_error!),
             ],
           ),
         ),
         actions: [
           TextButton(
             onPressed: _saving ? null : () => Navigator.of(context).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: _saving ? null : _save,
-            child: Text(_saving ? 'Guardando…' : 'Guardar'),
+            child: V370Text(_saving ? 'Guardando…' : 'Guardar'),
           ),
         ],
       ),
@@ -2507,7 +3801,7 @@ extension on _CustomerDetailsState {
       context: context,
       builder: (dialogContext) => AlertDialog(
         scrollable: true,
-        title: Text(title),
+        title: V370Text(title),
         content: Form(
           key: form,
           child: TextFormField(
@@ -2515,16 +3809,17 @@ extension on _CustomerDetailsState {
             autofocus: true,
             maxLines: maxLines,
             textCapitalization: TextCapitalization.sentences,
-            decoration: InputDecoration(labelText: label),
+            decoration: InputDecoration(labelText: v370UiNullable(label)),
             onChanged: (text) => value = text.trim(),
-            validator: (text) =>
-                (text ?? '').trim().isEmpty ? 'Completá este campo.' : null,
+            validator: (text) => (text ?? '').trim().isEmpty
+                ? v370UiLabel('Completá este campo.')
+                : null,
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
@@ -2532,7 +3827,7 @@ extension on _CustomerDetailsState {
                 Navigator.of(dialogContext).pop(value);
               }
             },
-            child: const Text('Guardar'),
+            child: const V370Text('Guardar'),
           ),
         ],
       ),
@@ -2552,7 +3847,7 @@ extension on _CustomerDetailsState {
       final db = await _openWorkshop();
       final code = await db.transaction((txn) async {
         final id = await _reserveOrderNumber(txn);
-        final code = 'V370-${id.toString().padLeft(3, '0')}';
+        final code = V370OrderCode.format(id);
 
         await txn.insert('work_orders', {
           'id': id,
@@ -2570,11 +3865,11 @@ extension on _CustomerDetailsState {
       if (!mounted) return;
       _reload();
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Orden $code creada.')));
+          .showSnackBar(SnackBar(content: V370Text('Orden $code creada.')));
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo crear la orden.')),
+        const SnackBar(content: V370Text('No se pudo crear la orden.')),
       );
     }
   }
@@ -2601,12 +3896,13 @@ class _OrderCustomerPickerState extends State<_OrderCustomerPicker> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     // Encabezado de alta de orden.
     return OrdenSocBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: OrdenSocHeader(
-          title: const Text('Nueva orden'),
+          title: const V370Text('Nueva orden'),
           headerActions: const [],
           showSectionMenu: false,
           actions: [
@@ -2614,8 +3910,8 @@ class _OrderCustomerPickerState extends State<_OrderCustomerPicker> {
               padding: const EdgeInsets.only(right: 4),
               child: IconButton(
                 onPressed: _createCustomerForOrder,
-                icon: const Icon(Icons.person_add_outlined),
-                tooltip: 'Nuevo cliente',
+                icon: const V370Icon(Icons.person_add_outlined),
+                tooltip: v370UiNullable('Nuevo cliente'),
               ),
             ),
           ],
@@ -2629,9 +3925,12 @@ class _OrderCustomerPickerState extends State<_OrderCustomerPicker> {
             if (snapshot.hasError) {
               return Center(
                 child: OutlinedButton(
-                  onPressed: () =>
-                      setState(() { _customers = _readCustomers(); }),
-                  child: const Text('No se pudo cargar Clientes. Reintentar'),
+                  onPressed: () => setState(() {
+                    _customers = _readCustomers();
+                  }),
+                  child: const V370Text(
+                    'No se pudo cargar Clientes. Reintentar',
+                  ),
                 ),
               );
             }
@@ -2641,7 +3940,7 @@ class _OrderCustomerPickerState extends State<_OrderCustomerPicker> {
               return const Center(
                 child: Padding(
                   padding: EdgeInsets.all(16),
-                  child: Text(
+                  child: V370Text(
                     'Todavía no hay clientes. Tocá Nuevo cliente para continuar.',
                   ),
                 ),
@@ -2656,7 +3955,7 @@ class _OrderCustomerPickerState extends State<_OrderCustomerPicker> {
                 if (index == 0) {
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 8),
-                    child: Text(
+                    child: V370Text(
                       'Elegir cliente',
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
@@ -2666,13 +3965,13 @@ class _OrderCustomerPickerState extends State<_OrderCustomerPicker> {
 
                 return Card(
                   child: ListTile(
-                    leading: const Icon(Icons.person_outline),
+                    leading: const V370Icon(Icons.person_outline),
                     title: Text(customer['customer'] as String),
-                    subtitle: Text(
+                    subtitle: V370Text(
                       customer['customer_phone'] as String? ??
                           'Sin teléfono registrado',
                     ),
-                    trailing: const Icon(Icons.chevron_right),
+                    trailing: const V370Icon(Icons.chevron_right),
                     onTap: () => Navigator.of(context).pop(customer),
                   ),
                 );
@@ -2703,8 +4002,8 @@ Future<void> _deleteWorkshopRecord(
     context: context,
     builder: (dialogContext) => AlertDialog(
       title: Text('Eliminar $label'),
-      content: Text(switch (target) {
-        _DeleteTarget.order => 'Se eliminarán la orden y su historial.',
+      content: V370Text(switch (target) {
+        _DeleteTarget.order => 'Se eliminarán la orden y su historial. Las salidas de inventario se conservarán; devolvé antes los repuestos que vuelvan físicamente al stock.',
         _DeleteTarget.device => 'Solo se puede eliminar un equipo sin órdenes.',
         _DeleteTarget.customer =>
           'Solo se puede eliminar un cliente sin equipos.',
@@ -2712,7 +4011,7 @@ Future<void> _deleteWorkshopRecord(
       actions: [
         TextButton(
           onPressed: () => Navigator.of(dialogContext).pop(false),
-          child: const Text('Cancelar'),
+          child: const V370Text('Cancelar'),
         ),
         FilledButton(
           onPressed: () => Navigator.of(dialogContext).pop(true),
@@ -2720,7 +4019,12 @@ Future<void> _deleteWorkshopRecord(
             backgroundColor: Theme.of(dialogContext).colorScheme.error,
             foregroundColor: Theme.of(dialogContext).colorScheme.onError,
           ),
-          child: const Text('Eliminar'),
+          child: V370Text(
+            'Eliminar',
+            style: TextStyle(
+              color: v370UiColor(context, const Color(0xFFFF6675)),
+            ),
+          ),
         ),
       ],
     ),
@@ -2759,7 +4063,7 @@ Future<void> _deleteWorkshopRecord(
     if (deleted != 1) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(switch (target) {
+          content: V370Text(switch (target) {
             _DeleteTarget.order =>
               'La orden tiene cobros registrados o ya no está disponible.',
             _DeleteTarget.device =>
@@ -2772,8 +4076,7 @@ Future<void> _deleteWorkshopRecord(
       return;
     }
 
-    if (target == _DeleteTarget.customer) {
-    }
+    if (target == _DeleteTarget.customer) {}
     if (onDeleted != null) {
       onDeleted();
     } else if (ModalRoute.of(context)?.isCurrent == true) {
@@ -2800,6 +4103,54 @@ Future<void> _createOrderSequence(Database db) async {
   ''');
 }
 
+Future<void> _migrateOrderCodes(DatabaseExecutor db) async {
+  // onUpgrade is already transactional. Keep the primary keys and relations.
+  final sequence = (await db.query('order_sequence')).single;
+  var highWater = sequence['last_number'] as int;
+  if (highWater < 0 || highWater > V370OrderCode.maxNumber) {
+    throw const FormatException('Numeración de órdenes inválida.');
+  }
+  final orders = await db.query('work_orders', columns: ['id', 'code']);
+  final planned = <int, String>{};
+  final used = <String>{};
+  for (final row in orders) {
+    final id = row['id'] as int;
+    final number = V370OrderCode.parse(row['code'] as String);
+    if (number == null) {
+      throw const FormatException('Hay un código de orden inválido.');
+    }
+    final code = V370OrderCode.format(number);
+    if (!used.add(code)) {
+      throw const FormatException('Hay códigos de orden duplicados.');
+    }
+    planned[id] = code;
+    highWater = math.max(highWater, math.max(id, number));
+  }
+  for (final entry in planned.entries) {
+    await db.update('work_orders', {'code': entry.value},
+      where: 'id = ?', whereArgs: [entry.key]);
+  }
+  await db.execute('''
+    UPDATE stock_movements SET order_code = (
+      SELECT code FROM work_orders WHERE id = stock_movements.order_id
+    ) WHERE order_id IS NOT NULL
+  ''');
+  // Deleted orders may still be referenced in the stock movement history.
+  final detached = await db.query('stock_movements',
+    columns: ['id', 'order_code'],
+    where: 'order_id IS NULL AND order_code IS NOT NULL');
+  for (final row in detached) {
+    final number = V370OrderCode.parse(row['order_code'] as String);
+    if (number == null) continue; // Preserve unknown historical references.
+    highWater = math.max(highWater, number);
+    await db.update('stock_movements',
+      {'order_code': V370OrderCode.format(number)},
+      where: 'id = ?', whereArgs: [row['id']]);
+  }
+  await db.update('order_sequence', {'last_number': highWater},
+    where: 'id = 1');
+}
+
 Future<int> _reserveOrderNumber(Transaction txn) async {
   await txn.rawUpdate('''
     UPDATE order_sequence
@@ -2814,7 +4165,11 @@ Future<int> _reserveOrderNumber(Transaction txn) async {
     columns: ['last_number'],
     where: 'id = 1',
   );
-  return rows.single['last_number'] as int;
+  final number = rows.single['last_number'] as int;
+  if (number > V370OrderCode.maxNumber) {
+    throw StateError('Order sequence exhausted');
+  }
+  return number;
 }
 
 String _budgetReference(Object? id) => 'PR-${id.toString().padLeft(6, '0')}';
@@ -2836,28 +4191,6 @@ Future<void> _createBudgets(Database db) async {
       amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0)
     )
   ''');
-
-  final orders = await db.query(
-    'work_orders',
-    columns: ['id'],
-    where: 'code = ?',
-    whereArgs: ['V370-001'],
-  );
-  if (orders.isEmpty) return;
-
-  final budgetId = await db.insert('budgets', {
-    'order_id': orders.single['id'],
-  });
-  await db.insert('budget_items', {
-    'budget_id': budgetId,
-    'description': 'Repuesto de prueba',
-    'amount_cents': 2500000,
-  });
-  await db.insert('budget_items', {
-    'budget_id': budgetId,
-    'description': 'Mano de obra de prueba',
-    'amount_cents': 1500000,
-  });
 }
 
 Future<List<Map<String, Object?>>> _readBudgets(String? orderCode) async {
@@ -2887,11 +4220,12 @@ class WorkshopBudgetsLink extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Card(
       child: ListTile(
-        leading: const Icon(Icons.receipt_long_outlined),
-        title: const Text('Presupuestos'),
-        trailing: const Icon(Icons.chevron_right),
+        leading: const V370Icon(Icons.receipt_long_outlined),
+        title: const V370Text('Presupuestos'),
+        trailing: const V370Icon(Icons.chevron_right),
         onTap: () => Navigator.of(context).push<void>(
           MaterialPageRoute(builder: (_) => const WorkshopBudgetsPage()),
         ),
@@ -2908,10 +4242,11 @@ class _OrderBudgetLink extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return ListTile(
-      leading: const Icon(Icons.receipt_long_outlined),
-      title: const Text('Ver presupuesto'),
-      trailing: const Icon(Icons.chevron_right),
+      leading: const V370Icon(Icons.receipt_long_outlined),
+      title: const V370Text('Ver presupuesto'),
+      trailing: const V370Icon(Icons.chevron_right),
       onTap: () async {
         await Navigator.of(context).push<void>(
           MaterialPageRoute(
@@ -2940,18 +4275,19 @@ class _WorkshopBudgetsPageState extends State<WorkshopBudgetsPage> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
-        title: const Text('Presupuestos'),
+        title: const V370Text('Presupuestos'),
         showSectionMenu: false,
       ),
 
       floatingActionButton: widget.orderCode == null
           ? null
           : FloatingActionButton.extended(
-              icon: const Icon(Icons.edit_outlined),
-              label: const Text('Crear o editar'),
+              icon: const V370Icon(Icons.edit_outlined),
+              label: const V370Text('Crear o editar'),
               onPressed: () async {
                 final saved = await Navigator.of(context).push<bool>(
                   MaterialPageRoute(
@@ -2959,7 +4295,9 @@ class _WorkshopBudgetsPageState extends State<WorkshopBudgetsPage> {
                   ),
                 );
                 if (mounted && saved == true) {
-                  setState(() { _budgets = _readBudgets(widget.orderCode); });
+                  setState(() {
+                    _budgets = _readBudgets(widget.orderCode);
+                  });
                 }
               },
             ),
@@ -2972,9 +4310,10 @@ class _WorkshopBudgetsPageState extends State<WorkshopBudgetsPage> {
           if (snapshot.hasError) {
             return Center(
               child: OutlinedButton(
-                onPressed: () =>
-                    setState(() { _budgets = _readBudgets(widget.orderCode); }),
-                child: const Text(
+                onPressed: () => setState(() {
+                  _budgets = _readBudgets(widget.orderCode);
+                }),
+                child: const V370Text(
                   'No se pudieron leer los presupuestos. Reintentar',
                 ),
               ),
@@ -2984,13 +4323,22 @@ class _WorkshopBudgetsPageState extends State<WorkshopBudgetsPage> {
           final budgets = snapshot.requireData;
           if (budgets.isEmpty) {
             return const Center(
-              child: Text('No hay presupuestos registrados.'),
+              child: V370Text('No hay presupuestos registrados.'),
             );
           }
 
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Chip(
+                    label: V370Text('Presupuestos: ${budgets.length}'),
+                  ),
+                ),
+              ),
               for (final (index, budget) in budgets.indexed)
                 _budgetCard(budget, index),
             ],
@@ -3003,17 +4351,17 @@ class _WorkshopBudgetsPageState extends State<WorkshopBudgetsPage> {
   Widget _budgetCard(Map<String, Object?> budget, int index) {
     final theme = Theme.of(context);
     final accent = index.isEven
-        ? const Color(0xff10d9ef)
-        : const Color(0xffedaafb);
+        ? v370UiColor(context, const Color(0xff10d9ef))
+        : v370UiColor(context, const Color(0xffedaafb));
     final shape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(12),
-      side: const BorderSide(color: Color(0xff454b55)),
+      side: BorderSide(color: v370UiColor(context, const Color(0xff454b55))),
     );
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Material(
-        color: const Color(0xff1e2229),
+        color: v370UiColor(context, const Color(0xff1e2229)),
         shape: shape,
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -3027,7 +4375,9 @@ class _WorkshopBudgetsPageState extends State<WorkshopBudgetsPage> {
               ),
             );
             if (mounted) {
-              setState(() { _budgets = _readBudgets(widget.orderCode); });
+              setState(() {
+                _budgets = _readBudgets(widget.orderCode);
+              });
             }
           },
           child: Stack(
@@ -3044,7 +4394,7 @@ class _WorkshopBudgetsPageState extends State<WorkshopBudgetsPage> {
                 child: LayoutBuilder(
                   builder: (context, constraints) => Row(
                     children: [
-                      const Icon(Icons.assignment_outlined, size: 23),
+                      const V370Icon(Icons.assignment_outlined, size: 23),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Column(
@@ -3073,9 +4423,14 @@ class _WorkshopBudgetsPageState extends State<WorkshopBudgetsPage> {
                         constraints: BoxConstraints(
                           maxWidth: constraints.maxWidth * .40,
                         ),
-                        decoration: const BoxDecoration(
+                        decoration: BoxDecoration(
                           border: Border(
-                            left: BorderSide(color: Color(0xff555d68)),
+                            left: BorderSide(
+                              color: v370UiColor(
+                                context,
+                                const Color(0xff555d68),
+                              ),
+                            ),
                           ),
                         ),
                         padding: const EdgeInsetsDirectional.only(start: 8),
@@ -3125,7 +4480,7 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
       if (order == null) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('La orden asociada ya no está disponible.'),
+            content: V370Text('La orden asociada ya no está disponible.'),
           ),
         );
         return;
@@ -3134,11 +4489,14 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
       await Navigator.of(context).push<void>(
         MaterialPageRoute(builder: (_) => _OrderDetails(order: order)),
       );
-      if (mounted) setState(() { _items = _loadItems(); });
+      if (mounted)
+        setState(() {
+          _items = _loadItems();
+        });
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo abrir la orden.')),
+          const SnackBar(content: V370Text('No se pudo abrir la orden.')),
         );
       }
     } finally {
@@ -3158,10 +4516,11 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
-        title: Text('Presupuesto · ${widget.budget['code']}'),
+        title: V370Text('Presupuesto · ${widget.budget['code']}'),
         showSectionMenu: false,
       ),
       body: FutureBuilder(
@@ -3171,7 +4530,7 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
             return const Center(child: CircularProgressIndicator());
           }
           if (snapshot.hasError) {
-            return const Center(child: Text('No se pudo leer el detalle.'));
+            return const Center(child: V370Text('No se pudo leer el detalle.'));
           }
 
           final items = snapshot.requireData;
@@ -3184,7 +4543,7 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
             children: [
               Card(
                 child: ListTile(
-                  leading: const Icon(Icons.person_outline),
+                  leading: const V370Icon(Icons.person_outline),
                   title: Text(widget.budget['customer'] as String),
                   subtitle: Text(
                     '${widget.budget['model']}\n'
@@ -3194,9 +4553,9 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
               ),
               const SizedBox(height: 12),
               Card(
-                color: const Color(0xff263943),
+                color: v370UiColor(context, const Color(0xff263943)),
                 child: ListTile(
-                  title: Text(
+                  title: V370Text(
                     'Total cotizado',
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
@@ -3207,14 +4566,17 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
                 ),
               ),
               const SizedBox(height: 16),
-              Text('Conceptos', style: Theme.of(context).textTheme.titleMedium),
+              V370Text(
+                'Conceptos',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               const SizedBox(height: 8),
               if (items.isEmpty)
-                const Card(child: ListTile(title: Text('Sin conceptos'))),
+                const Card(child: ListTile(title: V370Text('Sin conceptos'))),
               for (final item in items)
                 Card(
                   child: ListTile(
-                    leading: const Icon(Icons.receipt_long_outlined),
+                    leading: const V370Icon(Icons.receipt_long_outlined),
                     title: Text(item['description'] as String),
                     subtitle: Text(
                       '${item['quantity']} × '
@@ -3226,17 +4588,17 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
               const SizedBox(height: 12),
               if (widget.budget['validity_days'] != null)
                 ListTile(
-                  title: const Text('Validez'),
-                  trailing: Text('${widget.budget['validity_days']} días'),
+                  title: const V370Text('Validez'),
+                  trailing: V370Text('${widget.budget['validity_days']} días'),
                 ),
               if (widget.budget['warranty'] case final String warranty)
                 ListTile(
-                  title: const Text('Garantía'),
+                  title: const V370Text('Garantía'),
                   subtitle: Text(warranty),
                 ),
               if (widget.budget['notes'] case final String notes)
                 ListTile(
-                  title: const Text('Observaciones'),
+                  title: const V370Text('Observaciones'),
                   subtitle: Text(notes),
                 ),
               _WorkshopPdfButton(
@@ -3246,8 +4608,8 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
               if (widget.showOrderLink)
                 OutlinedButton.icon(
                   onPressed: _openingOrder ? null : _openRelatedOrder,
-                  icon: const Icon(Icons.receipt_long_outlined),
-                  label: const Text('Ir a la orden'),
+                  icon: const V370Icon(Icons.receipt_long_outlined),
+                  label: const V370Text('Ir a la orden'),
                 ),
             ],
           );
@@ -3274,23 +4636,6 @@ Future<void> _createCatalog(Database db) async {
       supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL
     )
   ''');
-
-  final supplierId = await db.insert('suppliers', {
-    'name': 'Proveedor de prueba',
-    'contact': 'repuestos@example.com',
-  });
-  await db.insert('stock_items', {
-    'name': 'Módulo de pantalla',
-    'model': 'Samsung Galaxy S22',
-    'quantity': 2,
-    'supplier_id': supplierId,
-  });
-  await db.insert('stock_items', {
-    'name': 'Puerto de carga',
-    'model': 'Motorola Moto G54',
-    'quantity': 4,
-    'supplier_id': supplierId,
-  });
 }
 
 class WorkshopCatalogLink extends StatelessWidget {
@@ -3306,15 +4651,16 @@ class WorkshopCatalogLink extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Card(
       child: ListTile(
-        leading: Icon(
+        leading: V370Icon(
           suppliers
               ? Icons.local_shipping_outlined
               : Icons.inventory_2_outlined,
         ),
-        title: Text(suppliers ? 'Proveedores' : 'Stock'),
-        trailing: const Icon(Icons.chevron_right),
+        title: V370Text(suppliers ? 'Proveedores' : 'Inventario'),
+        trailing: const V370Icon(Icons.chevron_right),
         onTap: () => Navigator.of(context).push<void>(
           MaterialPageRoute(
             builder: (_) => _CatalogPage(
@@ -3369,7 +4715,7 @@ class _CatalogPageState extends State<_CatalogPage> {
     }
 
     return db.rawQuery('''
-      SELECT i.id, i.name, i.model, i.quantity, i.supplier_id, s.name AS supplier
+      SELECT i.*, s.name AS supplier
       FROM stock_items i
       LEFT JOIN suppliers s ON s.id = i.supplier_id
       ORDER BY i.name COLLATE NOCASE, i.id
@@ -3380,7 +4726,10 @@ class _CatalogPageState extends State<_CatalogPage> {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(builder: (_) => _StockMovementsPage(item: item)),
     );
-    if (mounted) setState(() { _rows = _load(); });
+    if (mounted)
+      setState(() {
+        _rows = _load();
+      });
   }
 
   Future<void> _editStockItem([Map<String, Object?>? item]) async {
@@ -3389,7 +4738,10 @@ class _CatalogPageState extends State<_CatalogPage> {
       barrierDismissible: false,
       builder: (_) => _StockItemEditor(item: item),
     );
-    if (mounted && saved == true) setState(() { _rows = _load(); });
+    if (mounted && saved == true)
+      setState(() {
+        _rows = _load();
+      });
   }
 
   Future<void> _editSupplier([Map<String, Object?>? supplier]) async {
@@ -3402,16 +4754,19 @@ class _CatalogPageState extends State<_CatalogPage> {
       ),
     );
 
-    if (mounted && saved == true) setState(() { _rows = _load(); });
+    if (mounted && saved == true)
+      setState(() {
+        _rows = _load();
+      });
   }
 
   Widget _supplierAccentCard(Widget child, Color accent) {
     return Card(
-      color: const Color(0xff22272f),
+      color: v370UiColor(context, const Color(0xff22272f)),
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        side: const BorderSide(color: Color(0xff3d4652)),
+        side: BorderSide(color: v370UiColor(context, const Color(0xff3d4652))),
       ),
       child: Stack(
         children: [
@@ -3454,7 +4809,7 @@ class _CatalogPageState extends State<_CatalogPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
+          V370Text(
             phone.isNotEmpty
                 ? phone
                 : (supplier['contact'] as String? ?? 'Sin contacto registrado'),
@@ -3475,17 +4830,17 @@ class _CatalogPageState extends State<_CatalogPage> {
         children: [
           if (phone.isNotEmpty)
             IconButton(
-              tooltip: 'Abrir WhatsApp',
-              icon: const FaIcon(
+              tooltip: v370UiNullable('Abrir WhatsApp'),
+              icon: FaIcon(
                 FontAwesomeIcons.whatsapp,
-                color: Color(0xFF66BD88),
+                color: v370UiColor(context, const Color(0xFF66BD88)),
                 size: 23,
               ),
               onPressed: () async {
                 if (!RegExp(r'^\+[1-9][0-9]{5,14}$').hasMatch(number)) {
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
-                      content: Text(
+                      content: V370Text(
                         'Editá el teléfono e incluí + y el código de país.',
                       ),
                     ),
@@ -3498,7 +4853,7 @@ class _CatalogPageState extends State<_CatalogPage> {
                 );
               },
             ),
-          const Icon(Icons.chevron_right),
+          const V370Icon(Icons.chevron_right),
         ],
       ),
       onTap: () => _openSupplier(supplier['id'] as int),
@@ -3516,20 +4871,25 @@ class _CatalogPageState extends State<_CatalogPage> {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Text('Eliminar proveedor'),
-          content: Text(
+          title: const V370Text('Eliminar proveedor'),
+          content: V370Text(
             'Se eliminarán la ficha de ${supplier['name']} y todos sus datos. '
-            'Sus repuestos quedarán en Stock sin proveedor asociado. '
+            'Sus repuestos quedarán en Inventario sin proveedor asociado. '
             'Esta acción no se puede deshacer.',
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancelar'),
+              child: const V370Text('Cancelar'),
             ),
             FilledButton(
               onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Eliminar'),
+              child: V370Text(
+                'Eliminar',
+                style: TextStyle(
+                  color: v370UiColor(context, const Color(0xFFFF6675)),
+                ),
+              ),
             ),
           ],
         ),
@@ -3545,17 +4905,19 @@ class _CatalogPageState extends State<_CatalogPage> {
 
       if (!mounted) return;
       if (route?.isCurrent == true) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Proveedor eliminado.')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: V370Text('Proveedor eliminado.')),
+        );
         Navigator.of(context).pop();
       } else {
-        setState(() { _rows = _load(); });
+        setState(() {
+          _rows = _load();
+        });
       }
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo eliminar el proveedor.')),
+        const SnackBar(content: V370Text('No se pudo eliminar el proveedor.')),
       );
     } finally {
       if (mounted) setState(() => _deletingSupplier = false);
@@ -3572,25 +4934,27 @@ class _CatalogPageState extends State<_CatalogPage> {
         ),
       ),
     );
-    if (mounted) setState(() { _rows = _load(); });
+    if (mounted)
+      setState(() {
+        _rows = _load();
+      });
   }
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final isDetail = widget.supplierId != null;
     final title = isDetail
         ? 'Ficha del proveedor'
-        : (widget.suppliers ? 'Proveedores' : 'Stock');
+        : (widget.suppliers ? 'Proveedores' : 'Inventario');
 
     // Encabezado compartido de proveedores.
     final page = Scaffold(
-      bottomNavigationBar: widget.suppliers ? widget.supplierNavigation : null,
-      backgroundColor: widget.suppliers
-          ? Colors.transparent
-          : const Color(0xff11151d),
+      bottomNavigationBar: widget.supplierNavigation,
+      backgroundColor: Colors.transparent,
       appBar: widget.suppliers
           ? OrdenSocHeader(
-              title: Text(title),
+              title: V370Text(title),
               showSectionMenu: false,
               headerActions: [
                 if (isDetail)
@@ -3605,8 +4969,8 @@ class _CatalogPageState extends State<_CatalogPage> {
                         return const SizedBox.shrink();
                       }
                       return IconButton(
-                        tooltip: 'Editar proveedor',
-                        icon: const Icon(Icons.edit_outlined),
+                        tooltip: v370UiNullable('Editar proveedor'),
+                        icon: const V370Icon(Icons.edit_outlined),
                         onPressed: () => _editSupplier(rows.first),
                       );
                     },
@@ -3614,14 +4978,14 @@ class _CatalogPageState extends State<_CatalogPage> {
               ],
             )
           : OrdenSocHeader(
-              title: Text(title),
+              title: V370Text(title),
               showSectionMenu: false,
               actions: [
                 Padding(
                   padding: const EdgeInsets.only(right: 4),
                   child: IconButton(
-                    tooltip: 'Nuevo repuesto',
-                    icon: const Icon(Icons.add),
+                    tooltip: v370UiNullable('Nuevo repuesto'),
+                    icon: const V370Icon(Icons.add),
                     onPressed: () => _editStockItem(),
                   ),
                 ),
@@ -3630,31 +4994,51 @@ class _CatalogPageState extends State<_CatalogPage> {
       body: FutureBuilder<List<Map<String, Object?>>>(
         future: _rows,
         builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) {
+          if (snapshot.connectionState != ConnectionState.done &&
+              (widget.suppliers || !snapshot.hasData)) {
             return const Center(child: CircularProgressIndicator());
           }
           if (snapshot.hasError) {
             return Center(
               child: OutlinedButton(
-                onPressed: () => setState(() { _rows = _load(); }),
-                child: Text(
+                onPressed: () => setState(() {
+                  _rows = _load();
+                }),
+                child: V370Text(
                   widget.suppliers
                       ? 'No se pudieron cargar los proveedores. Reintentar'
-                      : 'No se pudo cargar Stock. Reintentar',
+                      : 'No se pudo cargar Inventario. Reintentar',
                 ),
               ),
             );
           }
 
           final rows = snapshot.requireData;
-          if (rows.isEmpty && (!widget.suppliers || isDetail)) {
-            return Center(
-              child: Text(
-                isDetail
-                    ? 'Proveedor no disponible.'
-                    : 'Todavía no hay repuestos registrados.',
-              ),
+          if (!widget.suppliers && !isDetail) {
+            return _InventoryContent(
+              rows: rows,
+              onEdit: (item) => _editStockItem(item),
+              onAdjust: _openStockMovements,
+              onSupplier: _openSupplier,
+              onAdd: () => _editStockItem(),
+              onProviders: () async {
+                await Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => _CatalogPage(
+                      suppliers: true,
+                      supplierNavigation: widget.supplierNavigation,
+                    ),
+                  ),
+                );
+                if (mounted)
+                  setState(() {
+                    _rows = _load();
+                  });
+              },
             );
+          }
+          if (rows.isEmpty && isDetail) {
+            return const Center(child: V370Text('Proveedor no disponible.'));
           }
 
           if (isDetail) {
@@ -3680,17 +5064,17 @@ class _CatalogPageState extends State<_CatalogPage> {
                         decoration: BoxDecoration(
                           border: Border.all(
                             color: supplier['active'] == 1
-                                ? const Color(0xff66bd88)
-                                : const Color(0xffaab2be),
+                                ? v370UiColor(context, const Color(0xff66bd88))
+                                : v370UiColor(context, const Color(0xffaab2be)),
                           ),
                           borderRadius: BorderRadius.circular(20),
                         ),
-                        child: Text(
+                        child: V370Text(
                           supplier['active'] == 1 ? 'Activo' : 'Inactivo',
                           style: TextStyle(
                             color: supplier['active'] == 1
-                                ? const Color(0xff66bd88)
-                                : const Color(0xffaab2be),
+                                ? v370UiColor(context, const Color(0xff66bd88))
+                                : v370UiColor(context, const Color(0xffaab2be)),
                           ),
                         ),
                       ),
@@ -3700,10 +5084,10 @@ class _CatalogPageState extends State<_CatalogPage> {
                 const Divider(),
                 _SupplierContactDetails(supplier: supplier),
                 const Divider(),
-                const ListTile(title: Text('Repuestos asociados')),
+                const ListTile(title: V370Text('Repuestos asociados')),
 
                 if (supplier['part'] == null)
-                  const ListTile(title: Text('Sin repuestos asociados')),
+                  const ListTile(title: V370Text('Sin repuestos asociados')),
                 for (final row in rows)
                   if (row['part'] != null)
                     ListTile(
@@ -3719,8 +5103,16 @@ class _CatalogPageState extends State<_CatalogPage> {
                   style: OutlinedButton.styleFrom(
                     foregroundColor: Theme.of(context).colorScheme.error,
                   ),
-                  icon: const Icon(Icons.delete_outline),
-                  label: const Text('Eliminar proveedor'),
+                  icon: const V370Icon(
+                    Icons.delete_outline,
+                    color: Color(0xFFFF6675),
+                  ),
+                  label: V370Text(
+                    'Eliminar proveedor',
+                    style: TextStyle(
+                      color: v370UiColor(context, const Color(0xFFFF6675)),
+                    ),
+                  ),
                 ),
               ],
             );
@@ -3738,70 +5130,44 @@ class _CatalogPageState extends State<_CatalogPage> {
               if (widget.suppliers) ...[
                 _supplierAccentCard(
                   ListTile(
-                    leading: const Icon(Icons.add_circle_outline),
-                    title: const Text('Nuevo proveedor'),
-                    trailing: const Icon(Icons.chevron_right),
+                    leading: const V370Icon(Icons.add_circle_outline),
+                    title: const V370Text('Nuevo proveedor'),
+                    trailing: const V370Icon(Icons.chevron_right),
                     onTap: () => _editSupplier(),
                   ),
-                  const Color(0xff00cbe7),
+                  v370UiColor(context, const Color(0xff00cbe7)),
                 ),
                 const SizedBox(height: 8),
               ],
               TextField(
                 decoration: InputDecoration(
-                  prefixIcon: const Icon(Icons.search),
+                  prefixIcon: const V370Icon(Icons.search),
                   border: widget.suppliers ? const OutlineInputBorder() : null,
-                  labelText: widget.suppliers
-                      ? 'Buscar proveedor'
-                      : 'Buscar repuesto o modelo',
+                  labelText: v370UiNullable(
+                    widget.suppliers
+                        ? 'Buscar proveedor'
+                        : 'Buscar repuesto o modelo',
+                  ),
                 ),
                 onChanged: (value) =>
                     setState(() => _search = value.trim().toLowerCase()),
               ),
               const SizedBox(height: 12),
               if (rows.isEmpty)
-                const ListTile(title: Text('Todavía no hay proveedores'))
+                const ListTile(title: V370Text('Todavía no hay proveedores'))
               else if (matches.isEmpty)
-                const ListTile(title: Text('Sin coincidencias')),
+                const ListTile(title: V370Text('Sin coincidencias')),
               for (final row in matches)
-                widget.suppliers
-                    ? _supplierAccentCard(
-                        _supplierListTile(row),
-                        const Color(0xffc9a6f2),
-                      )
-                    : Card(
-                        child: ListTile(
-                          title: Text(row['name'] as String),
-                          subtitle: Text(
-                            '${row['model']}\n${row['supplier'] ?? 'Sin proveedor'}',
-                          ),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text('${row['quantity']} u.'),
-                              IconButton(
-                                tooltip: 'Movimientos de stock',
-                                icon: const Icon(Icons.swap_vert),
-                                onPressed: () => _openStockMovements(row),
-                              ),
-                              IconButton(
-                                tooltip: 'Editar repuesto',
-                                icon: const Icon(Icons.edit_outlined),
-                                onPressed: () => _editStockItem(row),
-                              ),
-                            ],
-                          ),
-                          onTap: row['supplier_id'] is int
-                              ? () => _openSupplier(row['supplier_id'] as int)
-                              : null,
-                        ),
-                      ),
+                _supplierAccentCard(
+                  _supplierListTile(row),
+                  v370UiColor(context, const Color(0xffc9a6f2)),
+                ),
             ],
           );
         },
       ),
     );
-    return widget.suppliers ? OrdenSocBackdrop(child: page) : page;
+    return OrdenSocBackdrop(child: page);
   }
 }
 
@@ -3812,28 +5178,37 @@ class _OrderStatusBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final theme = Theme.of(context);
-    final accent = switch (status) {
-      'Diagnóstico' => const Color(0xFFB8A7DD),
-      'Presupuestado' => const Color(0xFFE0B87B),
-      'Reparación' => const Color(0xFF8EC2D4),
-      'Entregar' => const Color(0xFF9AC5A2),
-      _ => theme.colorScheme.onSurfaceVariant,
-    };
+    final accent = v370UiColor(context, _v370OrderStatusColor(status));
 
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 118),
+    return SizedBox(
+      width: 112,
+      height: 31,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: accent.withValues(alpha: 0.12),
+          color: accent.withValues(alpha: 0.17),
+          border: Border.all(color: accent.withValues(alpha: 0.52), width: 0.8),
           borderRadius: BorderRadius.circular(8),
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-          child: Text(
-            status,
-            textAlign: TextAlign.center,
-            style: theme.textTheme.labelMedium?.copyWith(color: accent),
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 5),
+          child: Center(
+            child: V370Text(
+              status == 'Retirado'
+                  ? 'Entregado'
+                  : status == 'Entregar'
+                  ? 'Entregar'
+                  : status,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: accent,
+                fontWeight: FontWeight.w700,
+                fontSize: 11,
+              ),
+            ),
           ),
         ),
       ),
@@ -3890,11 +5265,14 @@ class _OrderPhotosState extends State<_OrderPhotos> {
     setState(() => _busy = true);
     try {
       await action();
-      if (mounted) setState(() { _photos = _load(); });
+      if (mounted)
+        setState(() {
+          _photos = _load();
+        });
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(errorMessage)));
+            .showSnackBar(SnackBar(content: V370Text(errorMessage)));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -3914,7 +5292,7 @@ class _OrderPhotosState extends State<_OrderPhotos> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Elegí una imagen válida de hasta 750 KB.'),
+            content: V370Text('Elegí una imagen válida de hasta 750 KB.'),
           ),
         );
       }
@@ -3936,12 +5314,12 @@ class _OrderPhotosState extends State<_OrderPhotos> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
-        title: const Text('Quitar foto'),
-        content: const Text('¿Querés quitar esta foto de la orden?'),
+        title: const V370Text('Quitar foto'),
+        content: const V370Text('¿Querés quitar esta foto de la orden?'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(false),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialog).pop(true),
@@ -3949,7 +5327,7 @@ class _OrderPhotosState extends State<_OrderPhotos> {
               backgroundColor: Theme.of(dialog).colorScheme.error,
               foregroundColor: Theme.of(dialog).colorScheme.onError,
             ),
-            child: const Text('Quitar'),
+            child: const V370Text('Quitar'),
           ),
         ],
       ),
@@ -3973,7 +5351,7 @@ class _OrderPhotosState extends State<_OrderPhotos> {
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) => Dialog(
-          backgroundColor: const Color(0xff22272f),
+          backgroundColor: v370UiColor(context, const Color(0xff22272f)),
           child: SizedBox(
             height: MediaQuery.sizeOf(context).height * .65,
             child: Column(
@@ -3986,7 +5364,7 @@ class _OrderPhotosState extends State<_OrderPhotos> {
                         photos[index]['image'] as Uint8List,
                         fit: BoxFit.contain,
                         errorBuilder: (_, _, _) =>
-                            const Text('No se pudo mostrar la foto.'),
+                            const V370Text('No se pudo mostrar la foto.'),
                       ),
                     ),
                   ),
@@ -3995,24 +5373,24 @@ class _OrderPhotosState extends State<_OrderPhotos> {
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
                     IconButton(
-                      tooltip: 'Foto anterior',
+                      tooltip: v370UiNullable('Foto anterior'),
                       onPressed: index == 0
                           ? null
                           : () => setDialogState(() => index--),
-                      icon: const Icon(Icons.chevron_left),
+                      icon: const V370Icon(Icons.chevron_left),
                     ),
                     Text('${index + 1} / ${photos.length}'),
                     IconButton(
-                      tooltip: 'Foto siguiente',
+                      tooltip: v370UiNullable('Foto siguiente'),
                       onPressed: index == photos.length - 1
                           ? null
                           : () => setDialogState(() => index++),
-                      icon: const Icon(Icons.chevron_right),
+                      icon: const V370Icon(Icons.chevron_right),
                     ),
                     IconButton(
-                      tooltip: 'Cerrar fotos',
+                      tooltip: v370UiNullable('Cerrar fotos'),
                       onPressed: () => Navigator.of(dialogContext).pop(),
-                      icon: const Icon(Icons.close),
+                      icon: const V370Icon(Icons.close),
                     ),
                   ],
                 ),
@@ -4026,23 +5404,24 @@ class _OrderPhotosState extends State<_OrderPhotos> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return PopScope(
       canPop: !_busy,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('Fotos', style: Theme.of(context).textTheme.titleLarge),
+          V370Text('Fotos', style: Theme.of(context).textTheme.titleLarge),
           Wrap(
             children: [
               TextButton.icon(
                 onPressed: _busy ? null : () => _add(ImageSource.camera),
-                icon: const Icon(Icons.photo_camera_outlined),
-                label: const Text('Sacar foto'),
+                icon: const V370Icon(Icons.photo_camera_outlined),
+                label: const V370Text('Sacar foto'),
               ),
               TextButton.icon(
                 onPressed: _busy ? null : () => _add(ImageSource.gallery),
-                icon: const Icon(Icons.photo_library_outlined),
-                label: const Text('Galería'),
+                icon: const V370Icon(Icons.photo_library_outlined),
+                label: const V370Text('Galería'),
               ),
             ],
           ),
@@ -4056,15 +5435,17 @@ class _OrderPhotosState extends State<_OrderPhotos> {
                 return TextButton(
                   onPressed: _busy
                       ? null
-                      : () => setState(() { _photos = _load(); }),
-                  child: const Text(
+                      : () => setState(() {
+                          _photos = _load();
+                        }),
+                  child: const V370Text(
                     'No se pudieron leer las fotos. Reintentar',
                   ),
                 );
               }
               final photos = snapshot.requireData;
               if (photos.isEmpty) {
-                return const Text('Todavía no hay fotos adjuntas.');
+                return const V370Text('Todavía no hay fotos adjuntas.');
               }
               return Wrap(
                 spacing: 8,
@@ -4086,11 +5467,14 @@ class _OrderPhotosState extends State<_OrderPhotos> {
                             ),
                           ),
                           IconButton(
-                            tooltip: 'Quitar foto',
+                            tooltip: v370UiNullable('Quitar foto'),
                             onPressed: _busy
                                 ? null
                                 : () => _remove(photo['id'] as int),
-                            icon: const Icon(Icons.delete_outline),
+                            icon: const V370Icon(
+                              Icons.delete_outline,
+                              color: Color(0xFFFF6675),
+                            ),
                           ),
                         ],
                       ),
@@ -4140,16 +5524,16 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         scrollable: true,
-        title: const Text('Correo de contacto'),
+        title: const V370Text('Correo de contacto'),
         content: Form(
           key: form,
           child: TextFormField(
             initialValue: input,
             keyboardType: TextInputType.emailAddress,
             autocorrect: false,
-            decoration: const InputDecoration(
-              labelText: 'Correo electrónico',
-              helperText: 'Dejalo vacío para quitarlo.',
+            decoration: InputDecoration(
+              labelText: v370UiNullable('Correo electrónico'),
+              helperText: v370UiNullable('Dejalo vacío para quitarlo.'),
             ),
             onChanged: (value) => input = value.trim(),
             validator: (value) {
@@ -4158,14 +5542,14 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
                   RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(text)) {
                 return null;
               }
-              return 'Ingresá un correo válido.';
+              return v370UiLabel('Ingresá un correo válido.');
             },
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
@@ -4173,7 +5557,7 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
                 Navigator.of(dialogContext).pop(input);
               }
             },
-            child: const Text('Guardar'),
+            child: const V370Text('Guardar'),
           ),
         ],
       ),
@@ -4187,12 +5571,21 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
     try {
       final db = await _openWorkshop();
       if (value != null) {
-        final others = await db.query('customers',
-            columns: ['id'], where: 'id != ? AND lower(trim(email)) = ?',
-            whereArgs: [widget.customerId, value.toLowerCase()]);
+        final others = await db.query(
+          'customers',
+          columns: ['id'],
+          where: 'id != ? AND lower(trim(email)) = ?',
+          whereArgs: [widget.customerId, value.toLowerCase()],
+        );
         if (others.isNotEmpty) {
-          if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Ese correo ya pertenece a otro cliente. Revisá la ficha existente.')));
+          if (mounted)
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: V370Text(
+                  'Ese correo ya pertenece a otro cliente. Revisá la ficha existente.',
+                ),
+              ),
+            );
           return;
         }
       }
@@ -4203,11 +5596,14 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
         whereArgs: [widget.customerId],
       );
       if (updated != 1) throw StateError('Cliente no encontrado.');
-      if (mounted) setState(() { _email = Future.value(value); });
+      if (mounted)
+        setState(() {
+          _email = Future.value(value);
+        });
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar el correo.')),
+          const SnackBar(content: V370Text('No se pudo guardar el correo.')),
         );
       }
     } finally {
@@ -4217,26 +5613,29 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Card(
       child: FutureBuilder<String?>(
         future: _email,
         builder: (context, snapshot) {
           final loaded = snapshot.connectionState == ConnectionState.done;
           return ListTile(
-            leading: const Icon(Icons.email_outlined),
-            title: const Text('Correo de contacto'),
-            subtitle: Text(
+            leading: const V370Icon(Icons.email_outlined),
+            title: const V370Text('Correo de contacto'),
+            subtitle: V370Text(
               snapshot.hasError
                   ? 'No se pudo leer el correo. Tocá para reintentar.'
                   : !loaded
                   ? 'Cargando…'
                   : snapshot.data ?? 'Sin correo registrado',
             ),
-            trailing: const Icon(Icons.edit_outlined),
+            trailing: const V370Icon(Icons.edit_outlined),
             onTap: !loaded || _saving
                 ? null
                 : snapshot.hasError
-                ? () => setState(() { _email = _load(); })
+                ? () => setState(() {
+                    _email = _load();
+                  })
                 : () => _edit(snapshot.data),
           );
         },
@@ -4276,26 +5675,26 @@ class _CustomerAddressTileState extends State<_CustomerAddressTile> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         scrollable: true,
-        title: const Text('Dirección del cliente'),
+        title: const V370Text('Dirección del cliente'),
         content: TextFormField(
           initialValue: input,
           keyboardType: TextInputType.streetAddress,
-          decoration: const InputDecoration(
-            labelText: 'Dirección',
-            helperText: 'Dejalo vacío para quitarlo.',
+          decoration: InputDecoration(
+            labelText: v370UiNullable('Dirección'),
+            helperText: v370UiNullable('Dejalo vacío para quitarlo.'),
           ),
           onChanged: (value) => input = value.trim(),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
               Navigator.of(dialogContext).pop(input);
             },
-            child: const Text('Guardar'),
+            child: const V370Text('Guardar'),
           ),
         ],
       ),
@@ -4315,11 +5714,14 @@ class _CustomerAddressTileState extends State<_CustomerAddressTile> {
         whereArgs: [widget.customerId],
       );
       if (updated != 1) throw StateError('Cliente no encontrado.');
-      if (mounted) setState(() { _address = Future.value(value); });
+      if (mounted)
+        setState(() {
+          _address = Future.value(value);
+        });
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar la dirección.')),
+          const SnackBar(content: V370Text('No se pudo guardar la dirección.')),
         );
       }
     } finally {
@@ -4329,26 +5731,29 @@ class _CustomerAddressTileState extends State<_CustomerAddressTile> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Card(
       child: FutureBuilder<String?>(
         future: _address,
         builder: (context, snapshot) {
           final loaded = snapshot.connectionState == ConnectionState.done;
           return ListTile(
-            leading: const Icon(Icons.email_outlined),
-            title: const Text('Dirección del cliente'),
-            subtitle: Text(
+            leading: const V370Icon(Icons.location_on_outlined),
+            title: const V370Text('Dirección del cliente'),
+            subtitle: V370Text(
               snapshot.hasError
                   ? 'No se pudo leer la dirección. Tocá para reintentar.'
                   : !loaded
                   ? 'Cargando…'
                   : snapshot.data ?? 'Sin dirección registrada',
             ),
-            trailing: const Icon(Icons.edit_outlined),
+            trailing: const V370Icon(Icons.edit_outlined),
             onTap: !loaded || _saving
                 ? null
                 : snapshot.hasError
-                ? () => setState(() { _address = _load(); })
+                ? () => setState(() {
+                    _address = _load();
+                  })
                 : () => _edit(snapshot.data),
           );
         },
@@ -4361,7 +5766,12 @@ Future<void> _addBudgetQuantity(Database db) => db.execute(
   'ALTER TABLE budget_items ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1',
 );
 
-typedef _BudgetLine = ({String description, int quantity, int unitCents});
+typedef _BudgetLine = ({
+  String description,
+  int quantity,
+  int unitCents,
+  int? stockItemId,
+});
 
 class _BudgetEditor extends StatefulWidget {
   const _BudgetEditor({required this.code});
@@ -4374,6 +5784,7 @@ class _BudgetEditor extends StatefulWidget {
 
 class _BudgetEditorState extends State<_BudgetEditor> {
   final _lines = <_BudgetLine>[];
+  List<Map<String, Object?>> _usedParts = [];
   bool _loading = true;
   bool _saving = false;
   bool _loadFailed = false;
@@ -4395,7 +5806,7 @@ class _BudgetEditorState extends State<_BudgetEditor> {
       if (!mounted) return;
       final rows = await db.rawQuery(
         '''
-        SELECT i.description, i.quantity, i.amount_cents
+        SELECT i.description, i.quantity, i.amount_cents, i.stock_item_id
         FROM budget_items i
         JOIN budgets b ON b.id = i.budget_id
         JOIN work_orders o ON o.id = b.order_id
@@ -4405,8 +5816,10 @@ class _BudgetEditorState extends State<_BudgetEditor> {
         [widget.code],
       );
 
+      final usedParts = await _readUsedParts(widget.code);
       if (!mounted) return;
       setState(() {
+        _usedParts = usedParts;
         _validity = finance.validityDays?.toString() ?? '';
         _warranty = finance.warranty ?? '';
         _notes = finance.notes ?? '';
@@ -4416,6 +5829,7 @@ class _BudgetEditorState extends State<_BudgetEditor> {
             description: row['description'] as String,
             quantity: quantity,
             unitCents: (row['amount_cents'] as int) ~/ quantity,
+            stockItemId: row['stock_item_id'] as int?,
           ));
         }
         _loading = false;
@@ -4434,11 +5848,253 @@ class _BudgetEditorState extends State<_BudgetEditor> {
     return _parseAmount(input);
   }
 
-  Future<void> _editLine([int? index]) async {
+  Future<void> _linkPart(Map<String, Object?> part) async {
+    if (_saving || _loading || _loadFailed) return;
+    final stockId = part['id'] as int;
+    final linkedIndex = _lines.indexWhere(
+      (line) => line.stockItemId == stockId,
+    );
+    if (linkedIndex >= 0) {
+      await _editLine(linkedIndex);
+      return;
+    }
+    final candidates = <int>[
+      for (var i = 0; i < _lines.length; i++)
+        if (_lines[i].stockItemId == null) i,
+    ];
+    final choice = await showDialog<int>(
+      context: context,
+      builder: (dialog) => SimpleDialog(
+        title: V370Text('Vincular ${part['name']}'),
+        children: [
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: V370Text(
+              'Si ya presupuestaste el repuesto, elegí ese concepto. Se conservan su cantidad y precio.',
+            ),
+          ),
+          for (final index in candidates)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(dialog).pop(index),
+              child: Text(
+                '${_lines[index].description} · ${_budgetAmount(_lines[index].quantity * _lines[index].unitCents)} en total',
+              ),
+            ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.of(dialog).pop(-1),
+            child: const V370Text('Crear concepto nuevo (suma al total)'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == -1) {
+      await _editLine(null, part);
+    } else {
+      final line = _lines[choice];
+      setState(
+        () => _lines[choice] = (
+          description: line.description,
+          quantity: line.quantity,
+          unitCents: line.unitCents,
+          stockItemId: stockId,
+        ),
+      );
+    }
+  }
+
+  void _unlinkPart(int index) {
+    final line = _lines[index];
+    setState(
+      () => _lines[index] = (
+        description: line.description,
+        quantity: line.quantity,
+        unitCents: line.unitCents,
+        stockItemId: null,
+      ),
+    );
+  }
+
+  Widget _budgetPartsPanel() {
+    // One commercial link per stock item, even when units have different costs.
+    final groups = <int, List<Map<String, Object?>>>{};
+    for (final row in _usedParts) {
+      groups.putIfAbsent(row['id'] as int, () => []).add(row);
+    }
+    final total = _usedParts.fold<int>(
+      0,
+      (sum, row) =>
+          sum + (row['used'] as int) * (row['unit_cost_cents'] as int? ?? 0),
+    );
+    final incomplete = _usedParts.any((row) => row['unit_cost_cents'] == null);
+    final absentLinks = <int>[
+      for (var i = 0; i < _lines.length; i++)
+        if (_lines[i].stockItemId != null &&
+            !groups.containsKey(_lines[i].stockItemId))
+          i,
+    ];
+    return Card(
+      child: ExpansionTile(
+        leading: const V370Icon(Icons.inventory_2_outlined),
+        title: const V370Text('Repuestos vinculados a la orden'),
+        subtitle: V370Text(
+          '${groups.length} repuestos · ${incomplete ? 'Costo conocido' : 'Costo interno'}: ${_money(total)}',
+        ),
+        initiallyExpanded: groups.isNotEmpty || absentLinks.isNotEmpty,
+        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        children: [
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: V370Text(
+              'Información interna. No aparece en el PDF. Vincular un concepto existente no modifica su precio ni el stock.',
+              style: TextStyle(fontSize: 12),
+            ),
+          ),
+          if (groups.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(8),
+              child: V370Text(
+                'No hay repuestos utilizados. Podés presupuestar normalmente y vincularlos después.',
+              ),
+            ),
+          for (final entry in groups.entries) _budgetPartCard(entry.value),
+          for (final index in absentLinks)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(_lines[index].description),
+              subtitle: const V370Text(
+                'Vínculo comercial sin unidades utilizadas actualmente. El importe se conserva.',
+              ),
+              trailing: IconButton(
+                tooltip: v370UiNullable('Desvincular sin modificar importe'),
+                onPressed: _saving ? null : () => _unlinkPart(index),
+                icon: const Icon(Icons.link_off),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _budgetPartCard(List<Map<String, Object?>> rows) {
+    final first = rows.first;
+    final stockId = first['id'] as int;
+    final units = rows.fold<int>(0, (sum, row) => sum + (row['used'] as int));
+    final cost = rows.fold<int>(
+      0,
+      (sum, row) =>
+          sum + (row['used'] as int) * (row['unit_cost_cents'] as int? ?? 0),
+    );
+    final incomplete = rows.any((row) => row['unit_cost_cents'] == null);
+    final linkedIndex = _lines.indexWhere(
+      (line) => line.stockItemId == stockId,
+    );
+    final line = linkedIndex < 0 ? null : _lines[linkedIndex];
+    final part = <String, Object?>{...first, 'used': units};
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Card(
+        color: v370UiColor(context, const Color(0xff29323c)),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const V370Icon(Icons.memory),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      first['name'] as String,
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+              V370Text(
+                '$units u. · ${first['brand'] ?? ''} ${first['model'] ?? ''} · ${first['sku'] ?? ''}',
+              ),
+              const SizedBox(height: 8),
+              for (final row in rows)
+                V370Text(
+                  '${row['used']} u. × ${_orderPartCost(row['unit_cost_cents'] as int?)} / u.',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              V370Text(
+                '${incomplete ? 'Costo conocido (parcial)' : 'Costo interno total'}: ${_money(cost)}',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              if (line == null) ...[
+                const SizedBox(height: 8),
+                V370Text(
+                  'Sin vínculo comercial',
+                  style: TextStyle(
+                    color: v370UiColor(context, _inventoryAmber),
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _saving ? null : () => _linkPart(part),
+                  icon: const V370Icon(Icons.link),
+                  label: const V370Text('Vincular al presupuesto'),
+                ),
+              ] else ...[
+                const SizedBox(height: 8),
+                V370Text(
+                  'Vinculado a: ${line.description}',
+                  style: TextStyle(
+                    color: v370UiColor(context, _inventoryGreen),
+                  ),
+                ),
+                V370Text('Precio al cliente: ${_money(line.unitCents)} / u.'),
+                V370Text(
+                  'Importe del concepto: ${_money(line.quantity * line.unitCents)}',
+                ),
+                if (line.quantity != units)
+                  V370Text(
+                    'Cantidad cotizada: ${line.quantity}; utilizada: $units. Revisá si corresponde.',
+                    style: TextStyle(
+                      color: v370UiColor(context, _inventoryAmber),
+                      fontSize: 12,
+                    ),
+                  )
+                else if (!incomplete)
+                  V370Text(
+                    'Margen parcial: ${_money(line.quantity * line.unitCents - cost)}',
+                  ),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    TextButton.icon(
+                      onPressed: _saving ? null : () => _editLine(linkedIndex),
+                      icon: const Icon(Icons.edit_outlined),
+                      label: const V370Text('Editar concepto'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _saving
+                          ? null
+                          : () => _unlinkPart(linkedIndex),
+                      icon: const Icon(Icons.link_off),
+                      label: const V370Text('Desvincular'),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _editLine([int? index, Map<String, Object?>? part]) async {
     final initial = index == null ? null : _lines[index];
     final form = GlobalKey<FormState>();
-    var description = initial?.description ?? '';
-    var quantity = initial?.quantity.toString() ?? '1';
+    final stockId = initial?.stockItemId ?? (part?['id'] as int?);
+    final linked = stockId != null;
+    var description = initial?.description ?? (part?['name'] as String? ?? '');
+    var quantity =
+        initial?.quantity.toString() ?? (part?['used']?.toString() ?? '1');
     var price = initial == null
         ? ''
         : '${initial.unitCents ~/ 100},'
@@ -4448,7 +6104,7 @@ class _BudgetEditorState extends State<_BudgetEditor> {
       context: context,
       builder: (dialog) => AlertDialog(
         scrollable: true,
-        title: Text(index == null ? 'Agregar concepto' : 'Editar concepto'),
+        title: V370Text(index == null ? 'Agregar concepto' : 'Editar concepto'),
         content: Form(
           key: form,
           child: Column(
@@ -4456,45 +6112,53 @@ class _BudgetEditorState extends State<_BudgetEditor> {
             children: [
               TextFormField(
                 initialValue: description,
-                decoration: const InputDecoration(
-                  labelText: 'Concepto',
-                  prefixIcon: Icon(Icons.receipt_long_outlined),
+                decoration: InputDecoration(
+                  labelText: v370UiNullable('Concepto'),
+                  prefixIcon: V370Icon(Icons.receipt_long_outlined),
                 ),
                 onChanged: (value) => description = value,
                 validator: (value) => (value ?? '').trim().isEmpty
-                    ? 'Ingresá un concepto.'
+                    ? v370UiLabel('Ingresá un concepto.')
                     : null,
               ),
               const SizedBox(height: 12),
               TextFormField(
                 initialValue: quantity,
-                decoration: const InputDecoration(
-                  labelText: 'Cantidad',
-                  prefixIcon: Icon(Icons.numbers),
+                decoration: InputDecoration(
+                  labelText: v370UiNullable('Cantidad'),
+                  prefixIcon: V370Icon(Icons.numbers),
                 ),
                 keyboardType: TextInputType.number,
                 onChanged: (value) => quantity = value,
                 validator: (value) {
                   final number = int.tryParse((value ?? '').trim());
                   return number == null || number < 1 || number > 9999
-                      ? 'Ingresá una cantidad de 1 a 9999.'
+                      ? v370UiLabel('Ingresá una cantidad de 1 a 9999.')
                       : null;
                 },
               ),
               const SizedBox(height: 12),
               TextFormField(
                 initialValue: price,
-                decoration: const InputDecoration(
-                  labelText: 'Precio unitario en pesos',
-                  prefixIcon: Icon(Icons.payments_outlined),
-                  hintText: 'Ejemplo: 1250,50',
+                decoration: InputDecoration(
+                  labelText: v370UiNullable(
+                    linked
+                        ? 'Precio al cliente por unidad'
+                        : 'Precio unitario en pesos',
+                  ),
+                  prefixIcon: const V370Icon(Icons.payments_outlined),
+                  hintText: v370UiNullable('Ejemplo: 1250,50'),
                 ),
                 keyboardType: const TextInputType.numberWithOptions(
                   decimal: true,
                 ),
                 onChanged: (value) => price = value,
-                validator: (value) => _parsePrice(value ?? '') == null
-                    ? 'Ingresá un precio válido, sin separador de miles.'
+                validator: (value) =>
+                    _parsePrice((value ?? '').trim().isEmpty ? '0' : value!) ==
+                        null
+                    ? v370UiLabel(
+                        'Ingresá un precio válido, sin separador de miles.',
+                      )
                     : null,
               ),
             ],
@@ -4503,7 +6167,7 @@ class _BudgetEditorState extends State<_BudgetEditor> {
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialog).pop(),
-            child: const Text('Cancelar'),
+            child: const V370Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
@@ -4511,10 +6175,11 @@ class _BudgetEditorState extends State<_BudgetEditor> {
               Navigator.of(dialog).pop((
                 description: description.trim(),
                 quantity: int.parse(quantity.trim()),
-                unitCents: _parsePrice(price)!,
+                unitCents: _parsePrice(price.trim().isEmpty ? '0' : price)!,
+                stockItemId: stockId,
               ));
             },
-            child: const Text('Aplicar'),
+            child: const V370Text('Aplicar'),
           ),
         ],
       ),
@@ -4531,7 +6196,7 @@ class _BudgetEditorState extends State<_BudgetEditor> {
   }
 
   Future<void> _save() async {
-    if (_saving || _lines.isEmpty) return;
+    if (_saving || _loadFailed) return;
     final days = int.tryParse(_validity.trim());
     if (_validity.trim().isNotEmpty &&
         (days == null || days < 1 || days > 3650)) {
@@ -4552,30 +6217,25 @@ class _BudgetEditorState extends State<_BudgetEditor> {
       );
       final oldTotal = before.agreed;
       if (oldTotal != null && oldTotal != newTotal) {
-        if (before.paid) {
-          throw StateError('Desmarcá Cobrado antes de cambiar el total.');
-        }
-        if (newTotal < before.received) {
-          throw StateError('El nuevo total es menor que lo que ya cobraste.');
-        }
         if (!mounted) return;
         final confirmed = await showDialog<bool>(
           context: context,
           builder: (dialog) => AlertDialog(
-            title: const Text('Corregir total acordado'),
-            content: Text(
+            title: const V370Text('Corregir total acordado'),
+            content: V370Text(
               'Total anterior: ${_money(oldTotal)}\n'
               'Total nuevo: ${_money(newTotal)}\n'
-              'Saldo restante: ${_money(newTotal - before.received)}',
+              '${newTotal < before.received ? 'Cobrado en exceso' : 'Saldo restante'}: ${_money((newTotal - before.received).abs())}\n\n'
+              'Se conservan los pagos y se desmarca Cobrado si cambia el total.',
             ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.of(dialog).pop(false),
-                child: const Text('Cancelar'),
+                child: const V370Text('Cancelar'),
               ),
               FilledButton(
                 onPressed: () => Navigator.of(dialog).pop(true),
-                child: const Text('Guardar'),
+                child: const V370Text('Guardar'),
               ),
             ],
           ),
@@ -4617,18 +6277,56 @@ class _BudgetEditorState extends State<_BudgetEditor> {
         );
         await txn.delete(
           'budget_items',
-          where: 'budget_id = ?',
+          where: 'budget_id = ? AND stock_item_id IS NULL',
           whereArgs: [budgetId],
         );
+        final linkedRows = await txn.query(
+          'budget_items',
+          where: 'budget_id = ? AND stock_item_id IS NOT NULL',
+          whereArgs: [budgetId],
+        );
+        final linkedLines = _lines
+            .where((line) => line.stockItemId != null)
+            .toList();
+        final linkedIds = linkedLines.map((line) => line.stockItemId).toSet();
+        if (linkedIds.length != linkedLines.length) {
+          throw StateError('Hay un repuesto vinculado a más de un concepto.');
+        }
+        for (final row in linkedRows) {
+          if (!linkedIds.contains(row['stock_item_id'])) {
+            await txn.delete(
+              'budget_items',
+              where: 'id = ?',
+              whereArgs: [row['id']],
+            );
+          }
+        }
         for (final line in _lines) {
-          await txn.insert('budget_items', {
-            'budget_id': budgetId,
+          final values = {
             'description': line.description,
             'quantity': line.quantity,
             'amount_cents': line.quantity * line.unitCents,
-          });
+          };
+          final existing = linkedRows
+              .where((row) => row['stock_item_id'] == line.stockItemId)
+              .firstOrNull;
+          if (line.stockItemId == null || existing == null) {
+            await txn.insert('budget_items', {
+              'budget_id': budgetId,
+              'stock_item_id': line.stockItemId,
+              ...values,
+            });
+          } else {
+            await txn.update(
+              'budget_items',
+              values,
+              where: 'id = ?',
+              whereArgs: [existing['id']],
+            );
+          }
         }
         if (oldTotal != null && oldTotal != newTotal) {
+          await _clearPaidMarker(txn, orderId);
           await txn.update(
             'work_orders',
             {'agreed_cents': newTotal},
@@ -4638,6 +6336,7 @@ class _BudgetEditorState extends State<_BudgetEditor> {
         }
       });
 
+      v370SyncWorkshopReminders();
       if (mounted) Navigator.of(context).pop(true);
     } on StateError catch (error) {
       if (!mounted) return;
@@ -4656,6 +6355,7 @@ class _BudgetEditorState extends State<_BudgetEditor> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final total = _lines.fold<int>(
       0,
       (sum, line) => sum + line.quantity * line.unitCents,
@@ -4664,9 +6364,9 @@ class _BudgetEditorState extends State<_BudgetEditor> {
     return PopScope(
       canPop: !_saving,
       child: Scaffold(
-        backgroundColor: const Color(0xff11151d),
+        backgroundColor: v370UiColor(context, const Color(0xff11151d)),
         appBar: OrdenSocHeader(
-          title: const Text('Editar presupuesto'),
+          title: const V370Text('Editar presupuesto'),
           showSectionMenu: false,
         ),
         bottomNavigationBar: _loading || _loadFailed
@@ -4678,9 +6378,9 @@ class _BudgetEditorState extends State<_BudgetEditor> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Card(
-                      color: const Color(0xff263943),
+                      color: v370UiColor(context, const Color(0xff263943)),
                       child: ListTile(
-                        title: const Text('Total cotizado'),
+                        title: const V370Text('Total cotizado'),
                         trailing: Text(
                           _budgetAmount(total),
                           style: Theme.of(context).textTheme.titleLarge,
@@ -4689,8 +6389,8 @@ class _BudgetEditorState extends State<_BudgetEditor> {
                     ),
                     const SizedBox(height: 12),
                     FilledButton(
-                      onPressed: _saving || _lines.isEmpty ? null : _save,
-                      child: Text(
+                      onPressed: _saving ? null : _save,
+                      child: V370Text(
                         _saving ? 'Guardando…' : 'Guardar presupuesto',
                       ),
                     ),
@@ -4705,7 +6405,7 @@ class _BudgetEditorState extends State<_BudgetEditor> {
                   if (_error != null)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 12),
-                      child: Text(
+                      child: V370Text(
                         _error!,
                         style: TextStyle(
                           color: Theme.of(context).colorScheme.error,
@@ -4714,40 +6414,48 @@ class _BudgetEditorState extends State<_BudgetEditor> {
                     ),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Conceptos'),
-                    subtitle: Text('Orden ${widget.code}'),
+                    title: const V370Text('Conceptos'),
+                    subtitle: V370Text('Orden ${widget.code}'),
                   ),
                   for (var i = 0; i < _lines.length; i++)
                     Card(
                       child: ListTile(
                         title: Text(_lines[i].description),
-                        subtitle: Text(
+                        subtitle: V370Text(
+                          '${_lines[i].stockItemId == null ? '' : 'Repuesto vinculado · precio al cliente\n'}'
                           '${_lines[i].quantity} × ${_budgetAmount(_lines[i].unitCents)}\n'
                           'Subtotal: ${_budgetAmount(_lines[i].quantity * _lines[i].unitCents)}',
                         ),
                         onTap: _saving ? null : () => _editLine(i),
                         trailing: IconButton(
-                          tooltip: 'Quitar concepto',
+                          tooltip: v370UiNullable(
+                            'Quitar concepto (sin cambiar stock)',
+                          ),
                           onPressed: _saving
                               ? null
                               : () => setState(() => _lines.removeAt(i)),
-                          icon: const Icon(Icons.delete_outline),
+                          icon: const V370Icon(
+                            Icons.delete_outline,
+                            color: Color(0xFFFF6675),
+                          ),
                         ),
                       ),
                     ),
                   if (!_loadFailed) ...[
                     OutlinedButton.icon(
                       onPressed: _saving ? null : () => _editLine(),
-                      icon: const Icon(Icons.add),
-                      label: const Text('Agregar concepto'),
+                      icon: const V370Icon(Icons.add),
+                      label: const V370Text('Agregar concepto'),
                     ),
+                    const SizedBox(height: 12),
+                    _budgetPartsPanel(),
                     const SizedBox(height: 16),
                     TextFormField(
                       initialValue: _validity,
                       enabled: !_saving,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        labelText: 'Validez en días',
+                      decoration: InputDecoration(
+                        labelText: v370UiNullable('Validez en días'),
                       ),
                       onChanged: (value) => _validity = value,
                     ),
@@ -4755,15 +6463,19 @@ class _BudgetEditorState extends State<_BudgetEditor> {
                       initialValue: _warranty,
                       enabled: !_saving,
                       maxLength: 160,
-                      decoration: const InputDecoration(labelText: 'Garantía'),
+                      decoration: InputDecoration(
+                        labelText: v370UiNullable('Garantía'),
+                      ),
                       onChanged: (value) => _warranty = value,
                     ),
                     TextFormField(
                       initialValue: _notes,
                       enabled: !_saving,
                       maxLength: 400,
-                      decoration: const InputDecoration(
-                        labelText: 'Observaciones del presupuesto',
+                      decoration: InputDecoration(
+                        labelText: v370UiNullable(
+                          'Observaciones del presupuesto',
+                        ),
                       ),
                       onChanged: (value) => _notes = value,
                     ),
@@ -4797,24 +6509,24 @@ Future<bool?> _showWorkshopDevice(
     context: context,
     builder: (dialogContext) => AlertDialog(
       scrollable: true,
-      backgroundColor: const Color(0xff22272f),
+      backgroundColor: v370UiColor(context, const Color(0xff22272f)),
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(18),
-        side: const BorderSide(color: Color(0xff454b55)),
+        side: BorderSide(color: v370UiColor(context, const Color(0xff454b55))),
       ),
-      title: const Text('Ficha del equipo'),
+      title: const V370Text('Ficha del equipo'),
       content: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
           ListTile(
             contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.phone_android),
+            leading: const V370Icon(Icons.phone_android),
             title: Text(_deviceLabel(device)),
           ),
-          Text('Marca: ${device['brand'] ?? 'Sin registrar'}'),
-          Text('Modelo: ${device['model']}'),
+          V370Text('Marca: ${device['brand'] ?? 'Sin registrar'}'),
+          V370Text('Modelo: ${device['model']}'),
           Text('Color: ${device['color'] ?? 'Sin registrar'}'),
           Builder(
             builder: (tileContext) {
@@ -4822,8 +6534,8 @@ Future<bool?> _showWorkshopDevice(
                   (device['device_identifier'] as String?)?.trim() ?? '';
               return ListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('IMEI / Número de serie'),
-                subtitle: Text(
+                title: const V370Text('IMEI / Número de serie'),
+                subtitle: V370Text(
                   identifier.isEmpty ? 'Sin registrar' : identifier,
                 ),
                 onTap: identifier.isEmpty
@@ -4835,7 +6547,7 @@ Future<bool?> _showWorkshopDevice(
                         if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
-                            content: Text('Identificador copiado.'),
+                            content: V370Text('Identificador copiado.'),
                           ),
                         );
                       },
@@ -4848,7 +6560,7 @@ Future<bool?> _showWorkshopDevice(
               if (snapshot.hasError) {
                 return const Padding(
                   padding: EdgeInsets.only(top: 12),
-                  child: Text('No se pudo leer la información FRP.'),
+                  child: V370Text('No se pudo leer la información FRP.'),
                 );
               }
 
@@ -4863,12 +6575,12 @@ Future<bool?> _showWorkshopDevice(
       actions: [
         TextButton(
           onPressed: () => Navigator.of(dialogContext).pop(),
-          child: const Text('Cerrar'),
+          child: const V370Text('Cerrar'),
         ),
         if (canEdit)
           FilledButton(
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Editar'),
+            child: const V370Text('Editar'),
           ),
       ],
     ),
@@ -4903,13 +6615,17 @@ extension on _CustomerDetailsState {
           canPop: !saving,
           child: AlertDialog(
             scrollable: true,
-            backgroundColor: const Color(0xff22272f),
+            backgroundColor: v370UiColor(context, const Color(0xff22272f)),
             surfaceTintColor: Colors.transparent,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(18),
-              side: const BorderSide(color: Color(0xff454b55)),
+              side: BorderSide(
+                color: v370UiColor(context, const Color(0xff454b55)),
+              ),
             ),
-            title: Text(device == null ? 'Agregar equipo' : 'Editar equipo'),
+            title: V370Text(
+              device == null ? 'Agregar equipo' : 'Editar equipo',
+            ),
             content: Form(
               key: form,
               child: Column(
@@ -4920,7 +6636,7 @@ extension on _CustomerDetailsState {
                       initialValue: values[field.key],
                       enabled: !saving,
                       decoration: InputDecoration(
-                        labelText: field.value,
+                        labelText: v370UiNullable(field.value),
                         border: const OutlineInputBorder(),
                       ),
                       onChanged: (value) => values[field.key] = value.trim(),
@@ -4933,7 +6649,7 @@ extension on _CustomerDetailsState {
                         return null;
                       },
                     ),
-                  if (error != null) Text(error!),
+                  if (error != null) V370Text(error!),
                 ],
               ),
             ),
@@ -4942,7 +6658,7 @@ extension on _CustomerDetailsState {
                 onPressed: saving
                     ? null
                     : () => Navigator.of(dialogContext).pop(),
-                child: const Text('Cancelar'),
+                child: const V370Text('Cancelar'),
               ),
               FilledButton(
                 onPressed: saving
@@ -4993,7 +6709,7 @@ extension on _CustomerDetailsState {
                           }
                         }
                       },
-                child: Text(saving ? 'Guardando…' : 'Guardar'),
+                child: V370Text(saving ? 'Guardando…' : 'Guardar'),
               ),
             ],
           ),
@@ -5048,15 +6764,16 @@ class _ReceptionDialogState extends State<_ReceptionDialog> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return AlertDialog(
       scrollable: true,
-      backgroundColor: const Color(0xff22272f),
+      backgroundColor: v370UiColor(context, const Color(0xff22272f)),
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(18),
-        side: const BorderSide(color: Color(0xff454b55)),
+        side: BorderSide(color: v370UiColor(context, const Color(0xff454b55))),
       ),
-      title: const Text('Recepción de la orden'),
+      title: const V370Text('Recepción de la orden'),
       content: Form(
         key: _form,
         child: Column(
@@ -5065,7 +6782,7 @@ class _ReceptionDialogState extends State<_ReceptionDialog> {
           children: [
             ListTile(
               contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.phone_android),
+              leading: const V370Icon(Icons.phone_android),
               title: Text(
                 widget.deviceLabel,
                 style: Theme.of(context).textTheme.titleMedium,
@@ -5073,30 +6790,30 @@ class _ReceptionDialogState extends State<_ReceptionDialog> {
             ),
             const SizedBox(height: 12),
             TextFormField(
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 border: OutlineInputBorder(),
-                labelText: 'Falla declarada',
+                labelText: v370UiNullable('Falla declarada'),
               ),
               minLines: 2,
               maxLines: 4,
               onChanged: (value) => _issue = value.trim(),
               validator: (value) => (value ?? '').trim().isEmpty
-                  ? 'Ingresá la falla que informó el cliente.'
+                  ? v370UiLabel('Ingresá la falla que informó el cliente.')
                   : null,
             ),
             const SizedBox(height: 12),
             TextFormField(
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 border: OutlineInputBorder(),
-                labelText: 'Accesorios recibidos',
+                labelText: v370UiNullable('Accesorios recibidos'),
               ),
               onChanged: (value) => _accessories = value.trim(),
             ),
             const SizedBox(height: 12),
             TextFormField(
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 border: OutlineInputBorder(),
-                labelText: 'Observaciones del ingreso',
+                labelText: v370UiNullable('Observaciones del ingreso'),
               ),
               minLines: 2,
               maxLines: 4,
@@ -5106,13 +6823,14 @@ class _ReceptionDialogState extends State<_ReceptionDialog> {
             DropdownButtonFormField<String>(
               isExpanded: true,
               initialValue: _status,
-              decoration: const InputDecoration(
-                labelText: 'Estado',
+              decoration: InputDecoration(
+                labelText: v370UiNullable('Estado'),
                 border: OutlineInputBorder(),
               ),
               items: [
                 for (final status in _OrderDetailsState._statuses)
-                  DropdownMenuItem(value: status, child: Text(status)),
+                  if (status != 'Cancelado')
+                    DropdownMenuItem(value: status, child: V370Text(status)),
               ],
               onChanged: (value) {
                 if (value != null) setState(() => _status = value);
@@ -5124,15 +6842,17 @@ class _ReceptionDialogState extends State<_ReceptionDialog> {
       actions: [
         OutlinedButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancelar'),
+          child: const V370Text('Cancelar'),
         ),
         FilledButton(
           onPressed: _confirm,
           style: FilledButton.styleFrom(
-            backgroundColor: const Color(0xff10d9ef),
-            foregroundColor: const Color(0xff11151d),
+            backgroundColor: v370UiColor(context, const Color(0xff10d9ef)),
+            foregroundColor: Theme.of(context).brightness == Brightness.light
+                ? Colors.white
+                : const Color(0xff11151d),
           ),
-          child: const Text('Crear orden'),
+          child: const V370Text('Crear orden'),
         ),
       ],
     );
@@ -5184,7 +6904,7 @@ class _OrderReceptionCardState extends State<_OrderReceptionCard> {
       next = await showDialog<String>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: Text(label),
+          title: V370Text(label),
           content: TextFormField(
             initialValue: value,
             maxLines: 3,
@@ -5193,11 +6913,11 @@ class _OrderReceptionCardState extends State<_OrderReceptionCard> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Cancelar'),
+              child: const V370Text('Cancelar'),
             ),
             FilledButton(
               onPressed: () => Navigator.of(dialogContext).pop(value.trim()),
-              child: const Text('Guardar'),
+              child: const V370Text('Guardar'),
             ),
           ],
         ),
@@ -5211,11 +6931,11 @@ class _OrderReceptionCardState extends State<_OrderReceptionCard> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Cancelar'),
+              child: const V370Text('Cancelar'),
             ),
             FilledButton(
               onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Quitar'),
+              child: const V370Text('Quitar'),
             ),
           ],
         ),
@@ -5232,12 +6952,16 @@ class _OrderReceptionCardState extends State<_OrderReceptionCard> {
         whereArgs: [widget.code, previous],
       );
       if (!mounted) return;
-      setState(() { _reception = _load(); });
+      setState(() {
+        _reception = _load();
+      });
       if (count != 1) throw StateError('La recepción cambió');
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo actualizar la recepción.')),
+          const SnackBar(
+            content: V370Text('No se pudo actualizar la recepción.'),
+          ),
         );
       }
     }
@@ -5245,18 +6969,18 @@ class _OrderReceptionCardState extends State<_OrderReceptionCard> {
 
   Widget _field(String field, String label, String value, Object? previous) {
     return ListTile(
-      title: Text(label),
+      title: V370Text(label),
       subtitle: Text(value),
       trailing: PopupMenuButton<bool>(
-        tooltip: 'Acciones de $label',
+        tooltip: v370UiNullable('Acciones de $label'),
         onSelected: (clear) => _editField(field, label, previous, clear: clear),
         itemBuilder: (_) => [
           PopupMenuItem(
             value: false,
-            child: Text(previous == null ? 'Agregar' : 'Editar'),
+            child: V370Text(previous == null ? 'Agregar' : 'Editar'),
           ),
           if (field != 'received_at' && previous != null)
-            const PopupMenuItem(value: true, child: Text('Quitar')),
+            const PopupMenuItem(value: true, child: V370Text('Quitar')),
         ],
       ),
     );
@@ -5275,15 +6999,18 @@ class _OrderReceptionCardState extends State<_OrderReceptionCard> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Card(
       child: FutureBuilder<Map<String, Object?>>(
         future: _reception,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             return ListTile(
-              title: const Text('No se pudo leer la recepción.'),
-              subtitle: const Text('Tocá para reintentar.'),
-              onTap: () => setState(() { _reception = _load(); }),
+              title: const V370Text('No se pudo leer la recepción.'),
+              subtitle: const V370Text('Tocá para reintentar.'),
+              onTap: () => setState(() {
+                _reception = _load();
+              }),
             );
           }
 
@@ -5361,13 +7088,14 @@ class _SupplierContactDetails extends StatelessWidget {
     }
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo abrir el contacto.')),
+        const SnackBar(content: V370Text('No se pudo abrir el contacto.')),
       );
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final phone = (supplier['phone'] as String? ?? '').replaceAll(
       RegExp(r'[\s().-]'),
       '',
@@ -5385,13 +7113,13 @@ class _SupplierContactDetails extends StatelessWidget {
             children: [
               if ((supplier['contact'] as String? ?? '').trim().isNotEmpty)
                 ListTile(
-                  title: const Text('Contacto registrado'),
+                  title: const V370Text('Contacto registrado'),
                   subtitle: Text(supplier['contact'] as String),
                 ),
               for (final field in _supplierFields.entries)
                 if (supplier[field.key] != null)
                   ListTile(
-                    leading: Icon(switch (field.key) {
+                    leading: V370Icon(switch (field.key) {
                       'phone' => Icons.call_outlined,
                       'email' => Icons.mail_outline,
                       'address' || 'city' => Icons.location_on_outlined,
@@ -5400,7 +7128,7 @@ class _SupplierContactDetails extends StatelessWidget {
                       'hours' => Icons.schedule_outlined,
                       _ => Icons.info_outline,
                     }),
-                    title: Text(field.value),
+                    title: V370Text(field.value),
 
                     subtitle: Text(supplier[field.key].toString()),
                   ),
@@ -5416,16 +7144,16 @@ class _SupplierContactDetails extends StatelessWidget {
             children: [
               if (RegExp(r'^\+?[0-9]{6,15}$').hasMatch(phone))
                 OutlinedButton.icon(
-                  icon: const Icon(Icons.call_outlined),
-                  label: const Text('Llamar'),
+                  icon: const V370Icon(Icons.call_outlined),
+                  label: const V370Text('Llamar'),
                   onPressed: () =>
                       _open(context, Uri(scheme: 'tel', path: phone)),
                 ),
               if (RegExp(r'^\+[1-9][0-9]{5,14}$').hasMatch(phone))
                 OutlinedButton.icon(
-                  icon: const FaIcon(
+                  icon: FaIcon(
                     FontAwesomeIcons.whatsapp,
-                    color: Color(0xFF66BD88),
+                    color: v370UiColor(context, const Color(0xFF66BD88)),
                     size: 18,
                   ),
                   label: const Text('WhatsApp'),
@@ -5436,21 +7164,21 @@ class _SupplierContactDetails extends StatelessWidget {
                 ),
               if (website != null)
                 OutlinedButton.icon(
-                  icon: const Icon(Icons.language),
-                  label: const Text('Abrir web'),
+                  icon: const V370Icon(Icons.language),
+                  label: const V370Text('Abrir web'),
                   onPressed: () => _open(context, website),
                 ),
               if (email != null)
                 OutlinedButton.icon(
-                  icon: const Icon(Icons.email_outlined),
-                  label: const Text('Enviar correo'),
+                  icon: const V370Icon(Icons.email_outlined),
+                  label: const V370Text('Enviar correo'),
                   onPressed: () =>
                       _open(context, Uri(scheme: 'mailto', path: email)),
                 ),
               if (address != null)
                 OutlinedButton.icon(
-                  icon: const Icon(Icons.location_on_outlined),
-                  label: const Text('Ver en Maps'),
+                  icon: const V370Icon(Icons.location_on_outlined),
+                  label: const V370Text('Ver en Maps'),
                   onPressed: () => _open(
                     context,
                     Uri.https('www.google.com', '/maps/search/', {
@@ -5537,6 +7265,7 @@ class _SupplierEditorState extends State<_SupplierEditor> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     const camposPrincipales = ['phone', 'address', 'city'];
     return PopScope(
       canPop: !_saving,
@@ -5545,7 +7274,7 @@ class _SupplierEditorState extends State<_SupplierEditor> {
         child: Scaffold(
           backgroundColor: Colors.transparent,
           appBar: OrdenSocHeader(
-            title: Text(
+            title: V370Text(
               widget.supplier == null ? 'Nuevo proveedor' : 'Editar proveedor',
             ),
             showSectionMenu: false,
@@ -5564,14 +7293,14 @@ class _SupplierEditorState extends State<_SupplierEditor> {
                     child: TextFormField(
                       initialValue: _name,
                       enabled: !_saving,
-                      decoration: const InputDecoration(
-                        labelText: 'Nombre comercial',
-                        prefixIcon: Icon(Icons.storefront_outlined),
+                      decoration: InputDecoration(
+                        labelText: v370UiNullable('Nombre comercial'),
+                        prefixIcon: V370Icon(Icons.storefront_outlined),
                         border: OutlineInputBorder(),
                       ),
                       onChanged: (value) => _name = value,
                       validator: (value) => (value ?? '').trim().isEmpty
-                          ? 'Ingresá el nombre.'
+                          ? v370UiLabel('Ingresá el nombre.')
                           : null,
                     ),
                   ),
@@ -5597,9 +7326,9 @@ class _SupplierEditorState extends State<_SupplierEditor> {
                           _ => TextInputType.text,
                         },
                         decoration: InputDecoration(
-                          labelText: field.value,
+                          labelText: v370UiNullable(field.value),
                           border: const OutlineInputBorder(),
-                          prefixIcon: Icon(switch (field.key) {
+                          prefixIcon: V370Icon(switch (field.key) {
                             'phone' => Icons.call_outlined,
                             'address' || 'city' => Icons.location_on_outlined,
                             'website' => Icons.language,
@@ -5609,9 +7338,11 @@ class _SupplierEditorState extends State<_SupplierEditor> {
                             _ => Icons.info_outline,
                           }),
 
-                          helperText: field.key == 'phone'
-                              ? 'Para WhatsApp, usá + y el código de país.'
-                              : null,
+                          helperText: v370UiNullable(
+                            field.key == 'phone'
+                                ? 'Para WhatsApp, usá + y el código de país.'
+                                : null,
+                          ),
                         ),
                         onChanged: (value) => _fields[field.key] = value,
                         validator: (input) {
@@ -5619,7 +7350,9 @@ class _SupplierEditorState extends State<_SupplierEditor> {
                           if (value.isEmpty) return null;
                           if (field.key == 'website' &&
                               _supplierWebsite(value) == null) {
-                            return 'Ingresá una dirección web válida.';
+                            return v370UiLabel(
+                              'Ingresá una dirección web válida.',
+                            );
                           }
                           if (field.key == 'phone' &&
                               !RegExp(r'^\+?[0-9]{6,15}$').hasMatch(
@@ -5637,7 +7370,7 @@ class _SupplierEditorState extends State<_SupplierEditor> {
                     ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: Text(_active ? 'Activo' : 'Inactivo'),
+                    title: V370Text(_active ? 'Activo' : 'Inactivo'),
                     value: _active,
                     onChanged: _saving
                         ? null
@@ -5648,14 +7381,16 @@ class _SupplierEditorState extends State<_SupplierEditor> {
                     child: TextFormField(
                       initialValue: _contact,
                       enabled: !_saving,
-                      decoration: const InputDecoration(
-                        labelText: 'Contacto anterior (opcional)',
-                        helperText: 'Teléfono, correo o enlace',
+                      decoration: InputDecoration(
+                        labelText: v370UiNullable(
+                          'Contacto anterior (opcional)',
+                        ),
+                        helperText: v370UiNullable('Teléfono, correo o enlace'),
                       ),
                       onChanged: (value) => _contact = value,
                     ),
                   ),
-                  if (_error != null) Text(_error!),
+                  if (_error != null) V370Text(_error!),
                 ],
               ),
             ),
@@ -5675,11 +7410,11 @@ class _SupplierEditorState extends State<_SupplierEditor> {
                         onPressed: _saving
                             ? null
                             : () => Navigator.of(context).pop(),
-                        child: const Text('Cancelar'),
+                        child: const V370Text('Cancelar'),
                       ),
                       FilledButton(
                         onPressed: _saving ? null : _save,
-                        child: Text(_saving ? 'Guardando…' : 'Guardar'),
+                        child: V370Text(_saving ? 'Guardando…' : 'Guardar'),
                       ),
                     ],
                   ),
@@ -5711,6 +7446,13 @@ class _StockItemEditorState extends State<_StockItemEditor> {
   final _form = GlobalKey<FormState>();
   late String _name = widget.item?['name'] as String? ?? '';
   late String _model = widget.item?['model'] as String? ?? '';
+  late String _brand = widget.item?['brand'] as String? ?? '';
+  late String _category = widget.item?['category'] as String? ?? '';
+  late String _sku = widget.item?['sku'] as String? ?? '';
+  late String _price = widget.item?['price_cents'] is int
+      ? _money(widget.item!['price_cents'] as int).replaceFirst('ARS ', '')
+      : '';
+  late String _minimum = '${widget.item?['min_quantity'] ?? 2}';
   late int _supplierId = widget.item?['supplier_id'] as int? ?? 0;
   late Future<List<Map<String, Object?>>> _suppliers = _loadSuppliers();
   bool _saving = false;
@@ -5733,6 +7475,11 @@ class _StockItemEditorState extends State<_StockItemEditor> {
       final data = <String, Object?>{
         'name': _name.trim(),
         'model': _model.trim(),
+        'brand': _brand.trim(),
+        'category': _category.trim(),
+        'sku': _sku.trim(),
+        'price_cents': _price.trim().isEmpty ? null : _parseAmount(_price),
+        'min_quantity': int.parse(_minimum.trim()),
         'supplier_id': _supplierId == 0 ? null : _supplierId,
       };
       final item = widget.item;
@@ -5761,6 +7508,7 @@ class _StockItemEditorState extends State<_StockItemEditor> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return PopScope(
       canPop: !_saving,
       child: FutureBuilder<List<Map<String, Object?>>>(
@@ -5769,13 +7517,15 @@ class _StockItemEditorState extends State<_StockItemEditor> {
           final suppliers = snapshot.data;
           return AlertDialog(
             scrollable: true,
-            backgroundColor: const Color(0xff22272f),
+            backgroundColor: v370UiColor(context, const Color(0xff22272f)),
             surfaceTintColor: Colors.transparent,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(18),
-              side: const BorderSide(color: Color(0xff454b55)),
+              side: BorderSide(
+                color: v370UiColor(context, const Color(0xff454b55)),
+              ),
             ),
-            title: Text(
+            title: V370Text(
               widget.item == null ? 'Nuevo repuesto' : 'Editar repuesto',
             ),
             content: Form(
@@ -5786,29 +7536,98 @@ class _StockItemEditorState extends State<_StockItemEditor> {
                   TextFormField(
                     initialValue: _name,
                     enabled: !_saving,
-                    decoration: const InputDecoration(labelText: 'Nombre'),
+                    decoration: InputDecoration(
+                      labelText: v370UiNullable('Nombre'),
+                    ),
                     onChanged: (value) => _name = value,
                     validator: (value) => (value ?? '').trim().isEmpty
-                        ? 'Ingresá el nombre del repuesto.'
+                        ? v370UiLabel('Ingresá el nombre del repuesto.')
                         : null,
                   ),
                   TextFormField(
                     initialValue: _model,
                     enabled: !_saving,
-                    decoration: const InputDecoration(
-                      labelText: 'Modelo compatible',
+                    decoration: InputDecoration(
+                      labelText: v370UiNullable('Modelo compatible'),
                     ),
                     onChanged: (value) => _model = value,
                     validator: (value) => (value ?? '').trim().isEmpty
-                        ? 'Ingresá el modelo compatible.'
+                        ? v370UiLabel('Ingresá el modelo compatible.')
                         : null,
+                  ),
+                  TextFormField(
+                    initialValue: _brand,
+                    enabled: !_saving,
+                    decoration: InputDecoration(
+                      labelText: v370UiNullable('Marca (opcional)'),
+                    ),
+                    onChanged: (value) => _brand = value,
+                  ),
+                  TextFormField(
+                    initialValue: _category,
+                    enabled: !_saving,
+                    decoration: InputDecoration(
+                      labelText: v370UiNullable('Categoría'),
+                      hintText: v370UiNullable(
+                        'Batería, pantalla, pin de carga…',
+                      ),
+                    ),
+                    onChanged: (value) => _category = value,
+                  ),
+                  TextFormField(
+                    initialValue: _sku,
+                    enabled: !_saving,
+                    decoration: InputDecoration(
+                      labelText: v370UiNullable(
+                        'Código de repuesto (opcional)',
+                      ),
+                    ),
+                    onChanged: (value) => _sku = value,
+                  ),
+                  TextFormField(
+                    initialValue: _price,
+                    enabled: !_saving,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: v370UiNullable(
+                        'Coste de compra unitario (ARS)',
+                      ),
+                      hintText: '28000,00',
+                    ),
+                    onChanged: (value) => _price = value,
+                    validator: (value) =>
+                        (value ?? '').trim().isNotEmpty &&
+                            _parseAmount(value!) == null
+                        ? v370UiLabel('Ingresá un importe válido.')
+                        : null,
+                  ),
+                  TextFormField(
+                    initialValue: _minimum,
+                    enabled: !_saving,
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                      labelText: v370UiNullable('Stock mínimo'),
+                      helperText: v370UiNullable(
+                        'Umbral de alerta por repuesto',
+                      ),
+                    ),
+                    onChanged: (value) => _minimum = value,
+                    validator: (value) {
+                      final minimum = int.tryParse((value ?? '').trim());
+                      return minimum == null || minimum < 0 || minimum > 999999
+                          ? v370UiLabel('Ingresá un entero de 0 a 999999.')
+                          : null;
+                    },
                   ),
                   const SizedBox(height: 12),
                   if (snapshot.hasError)
                     TextButton(
-                      onPressed: () =>
-                          setState(() { _suppliers = _loadSuppliers(); }),
-                      child: const Text(
+                      onPressed: () => setState(() {
+                        _suppliers = _loadSuppliers();
+                      }),
+                      child: const V370Text(
                         'No se pudieron leer los proveedores. Reintentar',
                       ),
                     )
@@ -5821,7 +7640,7 @@ class _StockItemEditorState extends State<_StockItemEditor> {
                       items: [
                         const DropdownMenuItem(
                           value: 0,
-                          child: Text('Sin proveedor'),
+                          child: V370Text('Sin proveedor'),
                         ),
                         for (final supplier in suppliers)
                           DropdownMenuItem(
@@ -5840,18 +7659,18 @@ class _StockItemEditorState extends State<_StockItemEditor> {
                               }
                             },
                     ),
-                  if (_error != null) Text(_error!),
+                  if (_error != null) V370Text(_error!),
                 ],
               ),
             ),
             actions: [
               TextButton(
                 onPressed: _saving ? null : () => Navigator.of(context).pop(),
-                child: const Text('Cancelar'),
+                child: const V370Text('Cancelar'),
               ),
               FilledButton(
                 onPressed: _saving || suppliers == null ? null : _save,
-                child: Text(_saving ? 'Guardando…' : 'Guardar'),
+                child: V370Text(_saving ? 'Guardando…' : 'Guardar'),
               ),
             ],
           );
@@ -5883,7 +7702,228 @@ Future<void> _createStockMovements(Database db) async {
   );
 }
 
-typedef _StockMovementInput = ({int delta, String reason});
+typedef _StockMovementInput = ({int delta, String reason, int? target});
+
+class _StockMovementDialog extends StatefulWidget {
+  const _StockMovementDialog({
+    required this.incoming,
+    required this.correction,
+    required this.balance,
+  });
+
+  final bool incoming;
+  final bool correction;
+  final int balance;
+
+  @override
+  State<_StockMovementDialog> createState() => _StockMovementDialogState();
+}
+
+class _StockMovementDialogState extends State<_StockMovementDialog> {
+  final _form = GlobalKey<FormState>();
+  late final _quantity = TextEditingController(
+    text: '${widget.correction ? widget.balance : 1}',
+  );
+  final _reason = TextEditingController();
+
+  int get _minimum => widget.correction ? 0 : 1;
+  int get _maximum =>
+      !widget.correction && !widget.incoming && widget.balance < 999999
+      ? widget.balance
+      : (widget.correction && widget.balance > 999999
+            ? widget.balance
+            : 999999);
+  int? get _units => int.tryParse(_quantity.text.trim());
+  bool get _valid =>
+      _units != null && _units! >= _minimum && _units! <= _maximum;
+
+  @override
+  void dispose() {
+    _quantity.dispose();
+    _reason.dispose();
+    super.dispose();
+  }
+
+  void _step(int delta) {
+    final next = (_units ?? _minimum) + delta;
+    if (_maximum < _minimum) return;
+    final value = next.clamp(_minimum, _maximum).toInt().toString();
+    setState(() {
+      _quantity.value = TextEditingValue(
+        text: value,
+        selection: TextSelection.collapsed(offset: value.length),
+      );
+    });
+  }
+
+  void _save() {
+    if (!_form.currentState!.validate()) return;
+    final units = _units!;
+    final note = _reason.text.trim();
+    final reason = note.isNotEmpty
+        ? note
+        : widget.correction
+        ? 'Ajuste de inventario'
+        : widget.incoming
+        ? 'Entrada de repuesto'
+        : 'Salida de repuesto';
+    Navigator.of(context).pop<_StockMovementInput>((
+      delta: widget.incoming ? units : -units,
+      reason: reason,
+      target: widget.correction ? units : null,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    v370WatchLanguage(context);
+    final units = _units;
+    final result = !_valid
+        ? null
+        : widget.correction
+        ? units
+        : widget.balance + (widget.incoming ? units! : -units!);
+    final accent = widget.correction
+        ? v370UiColor(context, _inventoryViolet)
+        : widget.incoming
+        ? v370UiColor(context, _inventoryGreen)
+        : v370UiColor(context, _inventoryRed);
+    return AlertDialog(
+      scrollable: true,
+      backgroundColor: v370UiColor(context, const Color(0xff22272f)),
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: v370UiColor(context, const Color(0xff454b55))),
+      ),
+      title: V370Text(
+        widget.correction
+            ? 'Corregir cantidad'
+            : widget.incoming
+            ? 'Registrar entrada'
+            : 'Registrar salida',
+      ),
+      content: Form(
+        key: _form,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            V370Text(
+              'Stock actual: ${widget.balance} u.',
+              style: TextStyle(color: v370UiColor(context, _inventoryMuted)),
+            ),
+            const SizedBox(height: 12),
+            V370Text(
+              widget.correction ? 'Cantidad física real' : 'Unidades',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: accent,
+                    padding: EdgeInsets.zero,
+                    minimumSize: const Size(48, 48),
+                  ),
+                  onPressed: (_units ?? _minimum) <= _minimum
+                      ? null
+                      : () => _step(-1),
+                  child: Icon(
+                    Icons.remove,
+                    semanticLabel: v370UiNullable('Restar una unidad'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextFormField(
+                    controller: _quantity,
+                    keyboardType: TextInputType.number,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                    onChanged: (_) => setState(() {}),
+                    validator: (value) {
+                      final number = int.tryParse((value ?? '').trim());
+                      if (number == null ||
+                          number < _minimum ||
+                          number > _maximum) {
+                        return v370UiLabel('Cantidad inválida');
+                      }
+                      return null;
+                    },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: accent,
+                    padding: EdgeInsets.zero,
+                    minimumSize: const Size(48, 48),
+                  ),
+                  onPressed:
+                      (_units ?? _minimum) >= _maximum || _maximum < _minimum
+                      ? null
+                      : () => _step(1),
+                  child: Icon(
+                    Icons.add,
+                    semanticLabel: v370UiNullable('Sumar una unidad'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (result != null)
+              V370Text(
+                'Stock resultante: $result u.',
+                style: TextStyle(color: accent, fontWeight: FontWeight.w700),
+              ),
+            if (!widget.correction && !widget.incoming && !_valid)
+              V370Text(
+                'Ingresá una cantidad que no supere el stock disponible.',
+                style: TextStyle(
+                  color: v370UiColor(context, _inventoryAmber),
+                  fontSize: 12,
+                ),
+              ),
+            if (widget.correction)
+              V370Text(
+                'Ingresá la cantidad total que tenés físicamente. No modifica el precio.',
+                style: TextStyle(
+                  color: v370UiColor(context, _inventoryMuted),
+                  fontSize: 12,
+                ),
+              ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _reason,
+              decoration: InputDecoration(
+                labelText: v370UiNullable('Motivo (opcional)'),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const V370Text('Cancelar'),
+        ),
+        FilledButton(
+          onPressed: _valid ? _save : null,
+          child: const V370Text('Guardar'),
+        ),
+      ],
+    );
+  }
+}
 
 class _StockMovementsPage extends StatefulWidget {
   const _StockMovementsPage({required this.item});
@@ -5918,65 +7958,17 @@ class _StockMovementsPageState extends State<_StockMovementsPage> {
     });
   }
 
-  Future<void> _register(bool incoming) async {
-    final form = GlobalKey<FormState>();
-    var quantity = '';
-    var reason = '';
-
+  Future<void> _register(
+    bool incoming, {
+    bool correction = false,
+    required int balance,
+  }) async {
     final input = await showDialog<_StockMovementInput>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        scrollable: true,
-        backgroundColor: const Color(0xff22272f),
-        surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: const BorderSide(color: Color(0xff454b55)),
-        ),
-        title: Text(incoming ? 'Registrar entrada' : 'Registrar salida'),
-        content: Form(
-          key: form,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextFormField(
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Cantidad'),
-                onChanged: (value) => quantity = value.trim(),
-                validator: (value) {
-                  final number = int.tryParse((value ?? '').trim());
-                  if (number == null || number < 1 || number > 999999) {
-                    return 'Ingresá una cantidad de 1 a 999999.';
-                  }
-                  return null;
-                },
-              ),
-              TextFormField(
-                decoration: const InputDecoration(labelText: 'Motivo'),
-                onChanged: (value) => reason = value.trim(),
-                validator: (value) =>
-                    (value ?? '').trim().isEmpty ? 'Ingresá un motivo.' : null,
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancelar'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (!form.currentState!.validate()) return;
-              final units = int.parse(quantity);
-              Navigator.of(dialogContext).pop<_StockMovementInput>((
-                delta: incoming ? units : -units,
-                reason: reason,
-              ));
-            },
-            child: const Text('Guardar'),
-          ),
-        ],
+      builder: (_) => _StockMovementDialog(
+        incoming: incoming,
+        correction: correction,
+        balance: balance,
       ),
     );
 
@@ -5986,20 +7978,34 @@ class _StockMovementsPageState extends State<_StockMovementsPage> {
     try {
       final db = await _openWorkshop();
       final saved = await db.transaction((txn) async {
+        var delta = input.delta;
+        if (input.target != null) {
+          final current = await txn.query(
+            'stock_items',
+            columns: ['quantity'],
+            where: 'id = ?',
+            whereArgs: [_itemId],
+          );
+          if (current.isEmpty) return false;
+          delta = input.target! - (current.single['quantity'] as int);
+          if (delta == 0) return true;
+        }
         final updated = await txn.rawUpdate(
           '''
           UPDATE stock_items
           SET quantity = quantity + ?
           WHERE id = ? AND quantity + ? >= 0
         ''',
-          [input.delta, _itemId, input.delta],
+          [delta, _itemId, delta],
         );
         if (updated != 1) return false;
 
         await txn.insert('stock_movements', {
           'stock_item_id': _itemId,
-          'delta': input.delta,
-          'reason': input.reason,
+          'delta': delta,
+          'reason': input.target == null
+              ? input.reason
+              : 'Corrección: ${input.reason}',
           'recorded_at': DateTime.now().millisecondsSinceEpoch,
         });
         return true;
@@ -6007,18 +8013,22 @@ class _StockMovementsPageState extends State<_StockMovementsPage> {
 
       if (!mounted) return;
       if (saved) {
-        setState(() { _data = _load(); });
+        setState(() {
+          _data = _load();
+        });
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Stock insuficiente o repuesto no disponible.'),
+            content: V370Text('Stock insuficiente o repuesto no disponible.'),
           ),
         );
       }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo guardar el movimiento.')),
+          const SnackBar(
+            content: V370Text('No se pudo guardar el movimiento.'),
+          ),
         );
       }
     } finally {
@@ -6028,12 +8038,13 @@ class _StockMovementsPageState extends State<_StockMovementsPage> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return PopScope(
       canPop: !_saving,
       child: Scaffold(
-        backgroundColor: const Color(0xff11151d),
+        backgroundColor: v370UiColor(context, const Color(0xff11151d)),
         appBar: OrdenSocHeader(
-          title: const Text('Movimientos de stock'),
+          title: const V370Text('Movimientos de stock'),
           showSectionMenu: false,
         ),
         body: FutureBuilder(
@@ -6045,8 +8056,12 @@ class _StockMovementsPageState extends State<_StockMovementsPage> {
             if (snapshot.hasError) {
               return Center(
                 child: OutlinedButton(
-                  onPressed: () => setState(() { _data = _load(); }),
-                  child: const Text('No se pudo cargar el stock. Reintentar'),
+                  onPressed: () => setState(() {
+                    _data = _load();
+                  }),
+                  child: const V370Text(
+                    'No se pudo cargar el stock. Reintentar',
+                  ),
                 ),
               );
             }
@@ -6057,9 +8072,11 @@ class _StockMovementsPageState extends State<_StockMovementsPage> {
               children: [
                 Card(
                   child: ListTile(
-                    leading: const Icon(Icons.inventory_2_outlined),
+                    leading: const V370Icon(Icons.inventory_2_outlined),
                     title: Text(widget.item['name'] as String),
-                    subtitle: Text('Saldo: ${data.balance} unidades'),
+                    subtitle: V370Text(
+                      'Stock actual: ${data.balance} unidades',
+                    ),
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -6067,22 +8084,44 @@ class _StockMovementsPageState extends State<_StockMovementsPage> {
                   spacing: 12,
                   children: [
                     FilledButton(
-                      onPressed: _saving ? null : () => _register(true),
-                      child: const Text('Entrada'),
+                      onPressed: _saving
+                          ? null
+                          : () => _register(true, balance: data.balance),
+                      child: const V370Text('Entrada'),
                     ),
                     OutlinedButton(
-                      onPressed: _saving ? null : () => _register(false),
-                      child: const Text('Salida'),
+                      onPressed: _saving || data.balance == 0
+                          ? null
+                          : () => _register(false, balance: data.balance),
+                      child: const V370Text('Salida'),
+                    ),
+                    OutlinedButton(
+                      onPressed: _saving
+                          ? null
+                          : () => _register(
+                              true,
+                              correction: true,
+                              balance: data.balance,
+                            ),
+                      child: const V370Text('Corregir cantidad'),
                     ),
                   ],
                 ),
                 const Divider(),
                 if (data.history.isEmpty)
-                  const ListTile(title: Text('Todavía no hay movimientos.')),
+                  const ListTile(
+                    title: V370Text('Todavía no hay movimientos.'),
+                  ),
                 for (final movement in data.history)
                   Card(
                     child: ListTile(
-                      title: Text(movement['reason'] as String),
+                      title: Text(
+                        [
+                          movement['reason'],
+                          if (movement['order_code'] != null)
+                            movement['order_code'],
+                        ].join(' · '),
+                      ),
                       subtitle: Text(
                         MaterialLocalizations.of(context).formatShortDate(
                           DateTime.fromMillisecondsSinceEpoch(
@@ -6090,7 +8129,7 @@ class _StockMovementsPageState extends State<_StockMovementsPage> {
                           ),
                         ),
                       ),
-                      trailing: Text(
+                      trailing: V370Text(
                         '${(movement['delta'] as int) > 0 ? '+' : ''}'
                         '${movement['delta']} u.',
                       ),
@@ -6126,14 +8165,14 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
       context: context,
       builder: (dialog) => StatefulBuilder(
         builder: (context, setSelection) => AlertDialog(
-          title: const Text('Fotos para compartir'),
+          title: const V370Text('Fotos para compartir'),
           content: SizedBox(
             width: 420,
             height: 260,
             child: ListView.builder(
               itemCount: photos.length,
               itemBuilder: (context, index) => CheckboxListTile(
-                title: Text('Foto ${index + 1}'),
+                title: V370Text('Foto ${index + 1}'),
                 secondary: Image.memory(
                   photos[index]['image'] as Uint8List,
                   width: 52,
@@ -6154,14 +8193,16 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialog).pop(),
-              child: const Text('Cancelar'),
+              child: const V370Text('Cancelar'),
             ),
             FilledButton(
               onPressed: () => Navigator.of(dialog).pop([
                 for (var i = 0; i < photos.length; i++)
                   if (selected.contains(i)) photos[i],
               ]),
-              child: Text(selected.isEmpty ? 'Exportar sin fotos' : 'Exportar'),
+              child: V370Text(
+                selected.isEmpty ? 'Exportar sin fotos' : 'Exportar',
+              ),
             ),
           ],
         ),
@@ -6208,8 +8249,8 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
               )
             : <Map<String, Object?>>[];
 
-        if (widget.budget && items.isEmpty) {
-          throw StateError('Presupuesto sin conceptos.');
+        if (widget.budget && order['budget_id'] == null) {
+          throw StateError('Presupuesto no registrado.');
         }
 
         final photos = await txn.query(
@@ -6241,7 +8282,7 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
       pw.Widget heading(String label) => pw.Padding(
         padding: const pw.EdgeInsets.only(top: 18, bottom: 6),
         child: pw.Text(
-          label,
+          v370UiLabel(label),
           style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold),
         ),
       );
@@ -6249,7 +8290,7 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
       pw.Widget field(String label, Object? value) => pw.Padding(
         padding: const pw.EdgeInsets.only(bottom: 5),
         child: pw.Text(
-          '$label: ${(value?.toString().trim() ?? '').isEmpty ? 'Sin registrar' : value}',
+          '${v370UiLabel(label)}: ${(value?.toString().trim() ?? '').isEmpty ? v370UiLabel('Sin registrar') : value}',
         ),
       );
 
@@ -6270,8 +8311,8 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
           child: pw.Row(
             mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
             children: [
-              pw.Text(label, style: style),
-              pw.Text(value, style: style),
+              pw.Text(v370UiLabel(label), style: style),
+              pw.Text(v370UiLabel(value), style: style),
             ],
           ),
         );
@@ -6299,8 +8340,9 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
                   fontWeight: pw.FontWeight.bold,
                 ),
               ),
-              pw.Text('Servicio técnico'),
-              if (!widget.budget) pw.Text('Uso interno del taller'),
+              pw.Text(v370UiLabel('Servicio técnico')),
+              if (!widget.budget)
+                pw.Text(v370UiLabel('Uso interno del taller')),
               pw.Container(
                 margin: const pw.EdgeInsets.only(top: 8),
                 height: 2,
@@ -6313,14 +8355,16 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
           footer: (page) => pw.Align(
             alignment: pw.Alignment.centerRight,
             child: pw.Text(
-              '$documentReference · Página ${page.pageNumber} de ${page.pagesCount}',
+              v370UiLabel(
+                '$documentReference · Página ${page.pageNumber} de ${page.pagesCount}',
+              ),
               style: const pw.TextStyle(fontSize: 9),
             ),
           ),
           build: (_) => [
             pw.SizedBox(height: 12),
             pw.Text(
-              title,
+              v370UiLabel(title),
               style: pw.TextStyle(fontSize: 19, fontWeight: pw.FontWeight.bold),
             ),
             pw.SizedBox(height: 8),
@@ -6338,14 +8382,20 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
             field('Color', order['device_color']),
             if (widget.budget) ...[
               heading('Detalle del presupuesto'),
+              if (finance.agreed != null && finance.agreed != finance.quoted)
+                pw.Text(
+                  v370UiLabel(
+                    'Propuesta de modificación pendiente de aceptación.',
+                  ),
+                ),
               pw.TableHelper.fromTextArray(
                 headerDecoration: const pw.BoxDecoration(color: budgetTint),
-                headers: const [
+                headers: [
                   'Concepto',
                   'Cant.',
                   'Precio unitario',
                   'Subtotal',
-                ],
+                ].map(v370UiLabel).toList(),
                 data: [
                   for (final item in items)
                     [
@@ -6400,7 +8450,10 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
               if (order['frp_method'] != null)
                 field('Método FRP a utilizar', order['frp_method']),
               field('Observaciones del ingreso', order['intake_notes']),
-              field('Estado', order['status']),
+              field(
+                'Estado',
+                v370UiLabel(order['status']?.toString() ?? 'Sin registrar'),
+              ),
               if (pickup != null) field('Retiro pactado', _displayDate(pickup)),
             ],
             if (!widget.budget) ...[
@@ -6436,13 +8489,15 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
                     finance.notes != null)) ...[
               heading('Condiciones del presupuesto'),
               if (finance.validityDays != null)
-                field('Validez', '${finance.validityDays} días'),
+                field('Validez', v370UiLabel('${finance.validityDays} días')),
               if (finance.warranty != null) field('Garantía', finance.warranty),
               if (finance.notes != null) field('Observaciones', finance.notes),
             ],
             pw.SizedBox(height: 18),
             pw.Text(
-              'Firma / conformidad del cliente __________________________',
+              v370UiLabel(
+                'Firma / conformidad del cliente __________________________',
+              ),
             ),
             if (photos.isNotEmpty) ...[
               pw.NewPage(),
@@ -6498,7 +8553,7 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No se pudo exportar el PDF.')),
+          const SnackBar(content: V370Text('No se pudo exportar el PDF.')),
         );
       }
     } finally {
@@ -6508,10 +8563,11 @@ class _WorkshopPdfButtonState extends State<_WorkshopPdfButton> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return OutlinedButton.icon(
       onPressed: _busy ? null : _export,
-      icon: const Icon(Icons.picture_as_pdf_outlined),
-      label: Text(_busy ? 'Generando PDF…' : 'Exportar PDF'),
+      icon: const V370Icon(Icons.picture_as_pdf_outlined),
+      label: V370Text(_busy ? 'Generando PDF…' : 'Exportar PDF'),
     );
   }
 }
@@ -6552,8 +8608,14 @@ Future<void> saveDeviceFrp(
     final count = await txn.update(
       'work_orders',
       {'frp_method': ficha['method']},
-      where: 'device_id = ? AND code = ? AND status <> ? AND frp_method IS ?',
-      whereArgs: [deviceId, order['code'], 'Retirado', order['frp_method']],
+      where: 'device_id = ? AND code = ? AND status NOT IN (?, ?) AND frp_method IS ?',
+      whereArgs: [
+        deviceId,
+        order['code'],
+        'Retirado',
+        'Cancelado',
+        order['frp_method'],
+      ],
     );
     if (count != 1) {
       throw StateError('La orden cambió durante la consulta.');
@@ -6620,6 +8682,7 @@ class _DeviceFrpDetailsState extends State<_DeviceFrpDetails> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     if (_deleted) return const SizedBox.shrink();
     final deviceId = ficha['device_id'] as int?;
     final compilacion = ficha['build_number'] as String;
@@ -6630,41 +8693,47 @@ class _DeviceFrpDetailsState extends State<_DeviceFrpDetails> {
       children: [
         const SizedBox(height: 12),
         const Divider(),
-        Text('Información FRP', style: Theme.of(context).textTheme.titleMedium),
+        V370Text(
+          'Información FRP',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
         const SizedBox(height: 8),
-        const Text('Número de compilación'),
+        const V370Text('Número de compilación'),
         Row(
           children: [
             Expanded(child: SelectableText(compilacion)),
             IconButton(
-              tooltip: 'Copiar compilación',
-              icon: const Icon(Icons.copy_outlined),
+              tooltip: v370UiNullable('Copiar compilación'),
+              icon: const V370Icon(Icons.copy_outlined),
               onPressed: () async {
                 await Clipboard.setData(ClipboardData(text: compilacion));
                 if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Compilación copiada')),
+                  const SnackBar(content: V370Text('Compilación copiada')),
                 );
               },
             ),
           ],
         ),
-        Text('Marca detectada: ${_valor('brand')}'),
-        Text('Modelo detectado: ${_valor('model')}'),
+        V370Text('Marca detectada: ${_valor('brand')}'),
+        V370Text('Modelo detectado: ${_valor('model')}'),
         Text('Procesador (SoC): ${_valor('processor_soc')}'),
-        Text('Versión de Android: ${_valor('android_version')}'),
-        Text('Binario: ${_valor('binary')}'),
+        V370Text('Versión de Android: ${_valor('android_version')}'),
+        V370Text('Binario: ${_valor('binary')}'),
         Row(
           children: [
             Expanded(
-              child: Text(
+              child: V370Text(
                 'Método FRP: ${_valor('method', faltante: 'Sin seleccionar')}',
               ),
             ),
             if (deviceId != null)
               IconButton(
-                tooltip: 'Eliminar información FRP',
-                icon: const Icon(Icons.delete_outline),
+                tooltip: v370UiNullable('Eliminar información FRP'),
+                icon: const V370Icon(
+                  Icons.delete_outline,
+                  color: Color(0xFFFF6675),
+                ),
                 onPressed: _deleting ? null : () => _delete(deviceId),
               ),
           ],
@@ -6676,3 +8745,1715 @@ class _DeviceFrpDetailsState extends State<_DeviceFrpDetails> {
 
 // v370: cierre de copias y exportacion
 
+// Indicadores MVP: consultas de solo lectura; no modifica el esquema SQLite.
+class WorkshopIndicatorsPage extends StatefulWidget {
+  const WorkshopIndicatorsPage({super.key});
+
+  @override
+  State<WorkshopIndicatorsPage> createState() => _WorkshopIndicatorsPageState();
+}
+
+class _WorkshopIndicatorsPageState extends State<WorkshopIndicatorsPage>
+    with WidgetsBindingObserver {
+  late Future<Map<String, Object>> _data = _load();
+  int _days = 30;
+  String _area = "General";
+
+  void _refresh() {
+    if (mounted) setState(() => _data = _load());
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refresh();
+  }
+
+  Future<Map<String, Object>> _load() async {
+    final db = await _openWorkshop();
+    Future<int> count(String sql, [List<Object?> args = const []]) async {
+      final rows = await db.rawQuery(sql, args);
+      return (rows.first.values.first as num?)?.toInt() ?? 0;
+    }
+
+    final now = DateTime.now();
+    final tomorrow = DateTime(
+      now.year,
+      now.month,
+      now.day,
+    ).add(const Duration(days: 1));
+    final periodEnd = tomorrow.millisecondsSinceEpoch;
+    final since = tomorrow
+        .subtract(Duration(days: _days))
+        .millisecondsSinceEpoch;
+    final states = await db.rawQuery(
+      'SELECT status, COUNT(*) AS total FROM work_orders GROUP BY status ORDER BY status',
+    );
+    final paymentsByDay = await db.rawQuery(
+      "SELECT strftime('%Y-%m-%d', received_at / 1000, 'unixepoch', 'localtime') AS day, "
+      "SUM(amount_cents) AS total FROM order_payments "
+      "WHERE received_at >= ? AND received_at < ? "
+      "GROUP BY strftime('%Y-%m-%d', received_at / 1000, 'unixepoch', 'localtime') "
+      "ORDER BY day",
+      [since, periodEnd],
+    );
+    // Cada orden se contabiliza una sola vez por periodo.
+    final deliveriesByDay = await db.rawQuery(
+      '''
+      SELECT
+        strftime(
+          '%Y-%m-%d',
+          first_delivery / 1000,
+          'unixepoch',
+          'localtime'
+        ) AS day,
+        COUNT(*) AS total
+      FROM (
+        SELECT order_id, MIN(changed_at) AS first_delivery
+        FROM order_status_history
+        WHERE new_status = 'Retirado'
+          AND changed_at >= ?
+          AND changed_at < ?
+        GROUP BY order_id
+      )
+      GROUP BY day
+      ORDER BY day
+      ''',
+      [since, periodEnd],
+    );
+    final previousSince = tomorrow
+        .subtract(Duration(days: _days * 2))
+        .millisecondsSinceEpoch;
+    final previousPayments = await count(
+      'SELECT COALESCE(SUM(amount_cents),0) FROM order_payments '
+      'WHERE received_at >= ? AND received_at < ?',
+      [previousSince, since],
+    );
+    final finalizedPeriod = await count(
+      "SELECT COUNT(DISTINCT order_id) FROM order_status_history "
+      "WHERE new_status = 'Entregar' AND changed_at >= ? AND changed_at < ?",
+      [since, periodEnd],
+    );
+    final previousFinalized = await count(
+      "SELECT COUNT(DISTINCT order_id) FROM order_status_history "
+      "WHERE new_status = 'Entregar' AND changed_at >= ? AND changed_at < ?",
+      [previousSince, since],
+    );
+    final previousTransitions = await count(
+      'SELECT COUNT(*) FROM order_status_history WHERE changed_at >= ? AND changed_at < ?',
+      [previousSince, since],
+    );
+    final previousDeliveries = await count(
+      "SELECT COUNT(DISTINCT order_id) FROM order_status_history "
+      "WHERE new_status = 'Retirado' AND changed_at >= ? AND changed_at < ?",
+      [previousSince, since],
+    );
+    final previousMovements = await count(
+      'SELECT COUNT(*) FROM stock_movements WHERE recorded_at >= ? AND recorded_at < ?',
+      [previousSince, since],
+    );
+    final previousStockIn = await count(
+      'SELECT COALESCE(SUM(delta),0) FROM stock_movements '
+      'WHERE recorded_at >= ? AND recorded_at < ? AND delta > 0',
+      [previousSince, since],
+    );
+    final previousStockOut = await count(
+      'SELECT COALESCE(SUM(-delta),0) FROM stock_movements '
+      'WHERE recorded_at >= ? AND recorded_at < ? AND delta < 0',
+      [previousSince, since],
+    );
+    final stockDelta = await count(
+      'SELECT COALESCE(SUM(delta),0) FROM stock_movements WHERE recorded_at >= ? AND recorded_at < ?',
+      [since, periodEnd],
+    );
+    final previousStockDelta = await count(
+      'SELECT COALESCE(SUM(delta),0) FROM stock_movements '
+      'WHERE recorded_at >= ? AND recorded_at < ?',
+      [previousSince, since],
+    );
+    // A timestamped status transition exists; a creation date for customers,
+    // orders, budgets and catalog items does not exist in this schema.
+    // Do not infer historical creation counts from their numeric IDs.
+    // Reconstruccion de ciclos de reparacion completados.
+    final repairHistory = await db.rawQuery(
+      '''
+      SELECT h.order_id, h.previous_status, h.new_status,
+             h.changed_at, o.received_at, o.planning_json
+      FROM order_status_history h
+      JOIN work_orders o ON o.id = h.order_id
+      WHERE h.changed_at < ?
+        AND EXISTS (
+          SELECT 1
+          FROM order_status_history done
+          WHERE done.order_id = h.order_id
+            AND done.new_status = 'Entregar'
+            AND done.changed_at >= ?
+            AND done.changed_at < ?
+        )
+      ORDER BY h.order_id, h.id
+    ''',
+      [periodEnd, since, periodEnd],
+    );
+
+    // Solo descontar intervalos de bloqueo verificables.
+    List<({int start, int end})> readVerifiedBlocks(Object? raw) {
+      final blocks = <({int start, int end})>[];
+
+      if (raw is! String || raw.trim().isEmpty) {
+        return blocks;
+      }
+
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is! Map) return blocks;
+
+        final waits = decoded['waits'];
+        if (waits is! List) return blocks;
+
+        for (final wait in waits) {
+          if (wait is! Map) continue;
+
+          final changes = wait['changes'];
+          if (changes != null && changes is! List) continue;
+
+          final versions = <Object?>[if (changes is List) ...changes, wait];
+
+          int? began;
+          int? closed;
+          bool valid = true;
+
+          for (final version in versions) {
+            if (version is! Map || version['blocking'] != true) {
+              valid = false;
+              break;
+            }
+
+            final versionStart = version['start'];
+            if (versionStart is! int || versionStart < 0) {
+              valid = false;
+              break;
+            }
+
+            began ??= versionStart;
+
+            if (began != versionStart) {
+              valid = false;
+              break;
+            }
+
+            final end = version['end'];
+
+            if (end != null) {
+              if (end is! int || end < versionStart) {
+                valid = false;
+                break;
+              }
+
+              // La primera resolucion es verificable.
+              // Una reapertura sin fecha exacta no lo es.
+              closed = end;
+              break;
+            }
+          }
+
+          if (!valid || began == null) continue;
+
+          final until = closed ?? periodEnd;
+
+          if (until > began) {
+            blocks.add((start: began, end: until));
+          }
+        }
+      } catch (error) {
+        debugPrint('v370 indicadores: planning_json invalido: $error');
+      }
+
+      blocks.sort((a, b) => a.start.compareTo(b.start));
+      return blocks;
+    }
+
+    // Interseccion y union de bloqueos, sin duplicar esperas.
+    int blockedDuration(
+      int start,
+      int end,
+      List<({int start, int end})> blocks,
+    ) {
+      int total = 0;
+      int cursor = start;
+
+      for (final block in blocks) {
+        final from = block.start > cursor ? block.start : cursor;
+
+        final until = block.end < end ? block.end : end;
+
+        if (until > from) {
+          total += until - from;
+          cursor = until;
+        }
+
+        if (cursor >= end) break;
+      }
+
+      return total;
+    }
+
+    var verifiedBlocks = <({int start, int end})>[];
+
+    int? currentOrder;
+    int? repairStart;
+    int? lastAt;
+    String? lastStatus;
+
+    int accumulatedMs = 0;
+    int completedMs = 0;
+    int completedCycles = 0;
+
+    bool hasRepair = false;
+    bool reliable = true;
+
+    for (final row in repairHistory) {
+      final orderId = row['order_id'] as int;
+      final changedAt = row['changed_at'] as int;
+      final previous = _normalizarEstadoOrden(row['previous_status'] as String);
+      final next = _normalizarEstadoOrden(row['new_status'] as String);
+
+      if (currentOrder != orderId) {
+        currentOrder = orderId;
+        verifiedBlocks = readVerifiedBlocks(row['planning_json']);
+        accumulatedMs = 0;
+        repairStart = null;
+        hasRepair = false;
+        reliable = true;
+        lastAt = null;
+        lastStatus = null;
+
+        // Una orden puede ingresar directamente en Reparacion.
+        if (previous == 'Reparación') {
+          final received = row['received_at'] as int?;
+          if (received != null && received <= changedAt) {
+            repairStart = received;
+          } else {
+            reliable = false;
+          }
+        }
+      } else if (lastStatus != previous ||
+          (lastAt != null && changedAt < lastAt)) {
+        reliable = false;
+        repairStart = null;
+      }
+
+      // Cerrar el intervalo al abandonar Reparacion.
+      if (previous == 'Reparación' && next != 'Reparación') {
+        if (repairStart != null && changedAt >= repairStart) {
+          final blockedMs = blockedDuration(
+            repairStart,
+            changedAt,
+            verifiedBlocks,
+          );
+
+          accumulatedMs += changedAt - repairStart - blockedMs;
+          hasRepair = true;
+        } else {
+          reliable = false;
+        }
+
+        repairStart = null;
+      }
+
+      // Abrir un nuevo intervalo de Reparacion.
+      if (next == 'Reparación' && previous != 'Reparación') {
+        repairStart = changedAt;
+      }
+
+      // Contabilizar exclusivamente ciclos finalizados.
+      if (next == 'Entregar') {
+        if (reliable &&
+            hasRepair &&
+            changedAt >= since &&
+            changedAt < periodEnd) {
+          completedMs += accumulatedMs;
+          completedCycles++;
+        }
+      }
+
+      // Separar ciclos terminados, retirados o cancelados.
+      if (next == 'Entregar' || next == 'Retirado' || next == 'Cancelado') {
+        accumulatedMs = 0;
+        repairStart = null;
+        hasRepair = false;
+        reliable = true;
+      }
+
+      lastAt = changedAt;
+      lastStatus = next;
+    }
+
+    final avgMs = completedCycles == 0 ? null : completedMs / completedCycles;
+    return {
+      'previousTransitions': previousTransitions,
+      'previousDeliveries': previousDeliveries,
+      'previousMovements': previousMovements,
+      'previousStockIn': previousStockIn,
+      'previousStockOut': previousStockOut,
+      'stockDelta': stockDelta,
+      'previousStockDelta': previousStockDelta,
+      'previousPayments': previousPayments,
+      'finalizedPeriod': finalizedPeriod,
+      'previousFinalized': previousFinalized,
+      'avgRepairHours': avgMs == null ? -1.0 : avgMs / 3600000,
+      'paymentsByDay': paymentsByDay,
+      'deliveriesByDay': deliveriesByDay,
+      'customers': await count('SELECT COUNT(*) FROM customers'),
+      'orders': await count('SELECT COUNT(*) FROM work_orders'),
+      'budgets': await count('SELECT COUNT(*) FROM budgets'),
+      'states': states,
+      'payments': await count(
+        'SELECT COALESCE(SUM(amount_cents),0) FROM order_payments WHERE received_at >= ? AND received_at < ?',
+        [since, periodEnd],
+      ),
+      'stock': await count('SELECT COUNT(*) FROM stock_items'),
+      'units': await count('SELECT COALESCE(SUM(quantity),0) FROM stock_items'),
+      'movements': await count(
+        'SELECT COUNT(*) FROM stock_movements WHERE recorded_at >= ? AND recorded_at < ?',
+        [since, periodEnd],
+      ),
+      'retired': await count(
+        'SELECT COUNT(*) FROM work_orders WHERE status = ?',
+        ['Retirado'],
+      ),
+      'active': await count(
+        "SELECT COUNT(*) FROM work_orders WHERE status NOT IN ('Retirado','Entregar','Cancelado')",
+      ),
+      'ready': await count(
+        "SELECT COUNT(*) FROM work_orders WHERE status = 'Entregar'",
+      ),
+      'transitions': await count(
+        'SELECT COUNT(*) FROM order_status_history WHERE changed_at >= ? AND changed_at < ?',
+        [since, periodEnd],
+      ),
+      'deliveredPeriod': await count(
+        "SELECT COUNT(DISTINCT order_id) FROM order_status_history WHERE new_status = 'Retirado' AND changed_at >= ? AND changed_at < ?",
+        [since, periodEnd],
+      ),
+      'attendedCustomers': await count(
+        'SELECT COUNT(DISTINCT d.customer_id) FROM devices d JOIN work_orders w ON w.device_id = d.id',
+      ),
+      'stockIn': await count(
+        'SELECT COALESCE(SUM(delta),0) FROM stock_movements WHERE recorded_at >= ? AND recorded_at < ? AND delta > 0',
+        [since, periodEnd],
+      ),
+      'stockOut': await count(
+        'SELECT COALESCE(SUM(-delta),0) FROM stock_movements WHERE recorded_at >= ? AND recorded_at < ? AND delta < 0',
+        [since, periodEnd],
+      ),
+    };
+  }
+
+  static const _cyan = Color(0xFF57D7F5);
+  static const _muted = Color(0xFFAAB6C3);
+  static const _panel = Color(0xFF1A202A);
+  static const _border = Color(0xFF34414F);
+
+  static const _statusColors = <String, Color>{
+    'Pendiente': Color(0xFFFF6675),
+    'Diagnóstico': Color(0xFFC69AFF),
+    'Presupuestado': Color(0xFFFFD166),
+    'Reparación': Color(0xFF57D7F5),
+    'Entregar': Color(0xFF6BE6A0),
+    'Retirado': Color(0xFF729BFF),
+    'Cancelado': Color(0xFFC1CBD8),
+  };
+
+  String _stateLabel(String status) {
+    if (status == 'Entregar') return 'Listo para entregar';
+    if (status == 'Retirado') return 'Entregado';
+    return status;
+  }
+
+  IconData _metricIcon(String label) {
+    final name = label.toLowerCase();
+    if (name.contains('cliente')) return Icons.people_outline_rounded;
+    if (name.contains('entregar') || name.contains('retiro')) {
+      return Icons.inventory_2_outlined;
+    }
+    if (name.contains('entregad') || name.contains('entrega')) {
+      return Icons.task_alt_rounded;
+    }
+    if (name.contains('cobrad') || name.contains('pago')) {
+      return Icons.payments_outlined;
+    }
+    if (name.contains('presupuesto')) return Icons.receipt_long_outlined;
+    if (name.contains('stock') ||
+        name.contains('unidad') ||
+        name.contains('artículo'))
+      return Icons.inventory_2_outlined;
+    if (name.contains('movimiento')) return Icons.swap_horiz_rounded;
+    if (name.contains('cambio')) return Icons.sync_alt_rounded;
+    if (name.contains('activ') || name.contains('reparaci')) {
+      return Icons.build_outlined;
+    }
+    return Icons.assignment_outlined;
+  }
+
+  Widget _tile(
+    String label,
+    Object? value, {
+    Color color = _cyan,
+    int? current,
+    int? previous,
+    bool lowerIsBetter = false,
+    bool neutralTrend = false,
+    String? explanation,
+  }) {
+    final change = current == null || previous == null
+        ? (explanation ?? 'Sin historial comparable')
+        : _periodChange(current, previous);
+    final direction = current == null || previous == null || previous <= 0
+        ? 0
+        : current.compareTo(previous);
+    final favorable = lowerIsBetter ? direction < 0 : direction > 0;
+    final trendColor =
+        neutralTrend || direction == 0 || current == null || previous == null
+        ? v370UiColor(context, _muted)
+        : favorable
+        ? v370UiColor(context, const Color(0xFF6BE6A0))
+        : v370UiColor(context, const Color(0xFFFF6675));
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      decoration: BoxDecoration(
+        color: v370UiColor(context, _panel),
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: v370UiColor(context, _border)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: V370Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: v370UiColor(context, _muted),
+                    fontSize: 10.5,
+                  ),
+                ),
+              ),
+              V370Icon(
+                _metricIcon(label),
+                size: 16,
+                color: v370UiColor(context, color),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              '$value',
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(
+                color: v370UiColor(context, color),
+                fontSize: 21,
+                height: 1,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          const Spacer(),
+          Row(
+            children: [
+              V370Icon(
+                direction > 0
+                    ? Icons.arrow_upward_rounded
+                    : direction < 0
+                    ? Icons.arrow_downward_rounded
+                    : Icons.remove_rounded,
+                size: 14,
+                color: trendColor,
+              ),
+              const SizedBox(width: 3),
+              Expanded(
+                child: V370Text(
+                  change,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: trendColor,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _insightTile(
+    String label,
+    Object? value,
+    String insight, {
+    Color color = _cyan,
+    bool? positive,
+  }) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+    decoration: BoxDecoration(
+      color: v370UiColor(context, _panel),
+      borderRadius: BorderRadius.circular(13),
+      border: Border.all(color: v370UiColor(context, _border)),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: V370Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: v370UiColor(context, _muted),
+                  fontSize: 11,
+                ),
+              ),
+            ),
+            V370Icon(
+              _metricIcon(label),
+              color: v370UiColor(context, color),
+              size: 17,
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            '$value',
+            style: TextStyle(
+              color: v370UiColor(context, color),
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+        ),
+        const Spacer(),
+        V370Text(
+          insight,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: positive == null
+                ? v370UiColor(context, _muted)
+                : positive
+                ? v370UiColor(context, const Color(0xFF6BE6A0))
+                : v370UiColor(context, const Color(0xFFFF6675)),
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  String _moneyKpi(int cents) {
+    final amount = (cents / 100).round();
+    final digits = amount.toString();
+    final result = StringBuffer();
+    for (var i = 0; i < digits.length; i++) {
+      if (i > 0 && (digits.length - i) % 3 == 0) result.write('.');
+      result.write(digits[i]);
+    }
+    return '\$ ${result.toString()}';
+  }
+
+  String _periodChange(int current, int previous) {
+    final english = Localizations.localeOf(context).languageCode == 'en';
+
+    if (current == previous) {
+      return english ? 'No change' : 'Sin variación';
+    }
+
+    if (previous <= 0) {
+      return english ? 'No comparison base' : 'Sin base comparable';
+    }
+
+    final pct = (current - previous) * 100 / previous;
+    final sign = pct > 0 ? '+' : '-';
+
+    if (pct.abs() < 0.1) {
+      return '$sign<0.1 %';
+    }
+
+    final digits = pct.abs() >= 10 ? 0 : 1;
+    return '$sign${pct.abs().toStringAsFixed(digits)} %';
+  }
+
+  Widget _tiles(List<Widget> children) => GridView.count(
+    crossAxisCount: 2,
+    shrinkWrap: true,
+    physics: const NeverScrollableScrollPhysics(),
+    mainAxisExtent: 91,
+    mainAxisSpacing: 9,
+    crossAxisSpacing: 9,
+    children: children,
+  );
+
+  Widget _stockColumns(int incoming, int outgoing) {
+    final maxCount = incoming > outgoing ? incoming : outgoing;
+    Widget column(String label, int count, Color color) => Expanded(
+      child: Column(
+        children: [
+          Text(
+            '$count',
+            style: TextStyle(
+              color: v370UiColor(context, color),
+              fontSize: 20,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 7),
+          SizedBox(
+            height: 95,
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: FractionallySizedBox(
+                heightFactor: maxCount == 0
+                    ? 0.03
+                    : (count / maxCount).clamp(0.03, 1.0),
+                child: Container(
+                  width: 58,
+                  decoration: BoxDecoration(
+                    color: v370UiColor(context, color),
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(8),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 9),
+          V370Text(
+            label,
+            style: TextStyle(color: v370UiColor(context, _muted), fontSize: 12),
+          ),
+        ],
+      ),
+    );
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: v370UiColor(context, _panel),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: v370UiColor(context, _border)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          V370Text(
+            'Entradas y salidas · unidades del período',
+            style: TextStyle(color: v370UiColor(context, _muted), fontSize: 12),
+          ),
+          const SizedBox(height: 20),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              column(
+                'Entradas',
+                incoming,
+                v370UiColor(context, const Color(0xFF6BE6A0)),
+              ),
+              const SizedBox(width: 16),
+              column(
+                'Salidas',
+                outgoing,
+                v370UiColor(context, const Color(0xFFFF6675)),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bar(String label, int value, int maximum, Color color) {
+    final fraction = maximum > 0 ? (value / maximum).clamp(0.0, 1.0) : 0.0;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: V370Text(
+                  label,
+                  style: TextStyle(
+                    color: v370UiColor(context, const Color(0xFFEAF0F5)),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Text(
+                '$value',
+                style: TextStyle(
+                  color: v370UiColor(context, color),
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FractionallySizedBox(
+              widthFactor: fraction == 0 ? 0.001 : fraction,
+              child: Container(
+                height: 7,
+                decoration: BoxDecoration(
+                  color: v370UiColor(context, color),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chartPanel({required String title, required List<Widget> children}) =>
+      Container(
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(15, 15, 15, 3),
+        decoration: BoxDecoration(
+          color: v370UiColor(context, _panel),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: v370UiColor(context, _border)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            V370Text(
+              title,
+              style: TextStyle(
+                color: v370UiColor(context, _muted),
+                fontSize: 12,
+              ),
+            ),
+            const SizedBox(height: 14),
+            ...children,
+          ],
+        ),
+      );
+
+  Color _areaColor(String name) {
+    switch (name) {
+      case 'General':
+        return v370UiColor(context, const Color(0xFF57D7F5));
+      case 'Reparaciones':
+        return v370UiColor(context, const Color(0xFFFFB86B));
+      case 'Clientes':
+        return v370UiColor(context, const Color(0xFFB99AFF));
+      case 'Finanzas':
+        return v370UiColor(context, const Color(0xFF6BE6A0));
+      case 'Inventario':
+        return v370UiColor(context, const Color(0xFFE8C76D));
+      default:
+        return v370UiColor(context, const Color(0xFF72A6FF));
+    }
+  }
+
+  Widget _selector(String name, IconData icon) {
+    final chosen = _area == name;
+    final accent = _areaColor(name);
+    return InkWell(
+      onTap: () => setState(() => _area = name),
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 2),
+        decoration: BoxDecoration(
+          color: chosen
+              ? v370UiColor(context, const Color(0xFF153642))
+              : v370UiColor(context, const Color(0xFF202733)),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: chosen
+                ? v370UiColor(context, _cyan)
+                : v370UiColor(context, _border),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: V370Icon(icon, size: 21, color: accent),
+            ),
+            const SizedBox(height: 5),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                name,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: chosen ? FontWeight.w700 : FontWeight.w500,
+                  color: chosen
+                      ? v370UiColor(context, _cyan)
+                      : v370UiColor(context, const Color(0xFFD5DDE6)),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _generalDonut(Map<String, Object> d) {
+    final states = d['states'] as List<Map<String, Object?>>;
+    final counts = <String, int>{
+      for (final row in states)
+        '${row['status']}': (row['total'] as num?)?.toInt() ?? 0,
+    };
+    final total = d['orders'] as int;
+    final segments = [
+      for (final entry in _statusColors.entries)
+        _V370DonutSlice(
+          _stateLabel(entry.key),
+          counts[entry.key] ?? 0,
+          v370UiColor(context, entry.value),
+        ),
+    ];
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(15),
+      decoration: BoxDecoration(
+        color: v370UiColor(context, _panel),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: v370UiColor(context, _border)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          V370Text(
+            'Distribución de órdenes',
+            style: TextStyle(
+              color: v370UiColor(context, const Color(0xFFEAF0F5)),
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 4),
+          V370Text(
+            'Porcentaje de órdenes en cada estado actual',
+            style: TextStyle(color: v370UiColor(context, _muted), fontSize: 11),
+          ),
+          const SizedBox(height: 15),
+          Center(
+            child: SizedBox(
+              height: 176,
+              width: 176,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  CustomPaint(
+                    size: const Size(176, 176),
+                    painter: _V370GeneralDonutPainter(
+                      segments,
+                      Theme.of(context).brightness == Brightness.light,
+                    ),
+                  ),
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '$total',
+                        style: TextStyle(
+                          color: v370UiColor(context, const Color(0xFFEAF0F5)),
+                          fontSize: 31,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      V370Text(
+                        'órdenes',
+                        style: TextStyle(
+                          color: v370UiColor(context, _muted),
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          for (final segment in segments)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 9),
+              child: Row(
+                children: [
+                  Container(
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: segment.color,
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: V370Text(
+                      segment.label,
+                      style: TextStyle(
+                        color: v370UiColor(context, const Color(0xFFD5DDE6)),
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '${segment.count}',
+                    style: TextStyle(
+                      color: v370UiColor(context, const Color(0xFFEAF0F5)),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    width: 45,
+                    child: Text(
+                      total == 0
+                          ? '0 %'
+                          : '${(segment.count * 100 / total).toStringAsFixed(0)} %',
+                      textAlign: TextAlign.right,
+                      style: TextStyle(
+                        color: v370UiColor(context, _muted),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (total == 0)
+            V370Text(
+              'Todavía no hay órdenes registradas.',
+              style: TextStyle(
+                color: v370UiColor(context, _muted),
+                fontSize: 11,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _summaryRow(String label, Object? value) => Padding(
+    padding: const EdgeInsets.only(bottom: 13),
+    child: Row(
+      children: [
+        Expanded(
+          child: V370Text(
+            label,
+            style: TextStyle(
+              color: v370UiColor(context, const Color(0xFFD5DDE6)),
+              fontSize: 12,
+            ),
+          ),
+        ),
+        Text(
+          '$value',
+          style: TextStyle(
+            color: v370UiColor(context, _cyan),
+            fontWeight: FontWeight.w800,
+            fontSize: 15,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _dailyChart(
+    String title,
+    List<Map<String, Object?>> rows,
+    Color color, {
+    bool money = false,
+  }) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    String dayKey(DateTime date) => date.toIso8601String().substring(0, 10);
+    final totals = <String, int>{
+      for (final row in rows)
+        row['day'] as String: (row['total'] as num?)?.toInt() ?? 0,
+    };
+    final values = List<int>.generate(_days, (i) {
+      final date = today.subtract(Duration(days: _days - 1 - i));
+      return totals[dayKey(date)] ?? 0;
+    });
+    final maxValue = values.fold<int>(0, (a, b) => a > b ? a : b);
+    final tickStep = maxValue <= 4 ? 1 : (maxValue / 4).ceil();
+    final axisMaximum = (maxValue / tickStep).ceil() * tickStep;
+    final startDate = today.subtract(Duration(days: _days - 1));
+    String dateLabel(DateTime date) =>
+        '${date.day.toString().padLeft(2, '0')}/${date.month.toString().padLeft(2, '0')}';
+    return Container(
+      padding: const EdgeInsets.all(15),
+      decoration: BoxDecoration(
+        color: v370UiColor(context, _panel),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: v370UiColor(context, _border)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          V370Text(
+            title,
+            style: TextStyle(
+              color: v370UiColor(context, const Color(0xFFEAF0F5)),
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 5),
+          V370Text(
+            money
+                ? 'Eje vertical: importe cobrado (ARS) · Eje horizontal: fecha'
+                : 'Eje vertical: cantidad de órdenes · Eje horizontal: fecha',
+            style: TextStyle(color: v370UiColor(context, _muted), fontSize: 10),
+          ),
+          const SizedBox(height: 14),
+          if (maxValue == 0)
+            Padding(
+              padding: EdgeInsets.symmetric(vertical: 24),
+              child: Center(
+                child: V370Text(
+                  'Sin registros en este período',
+                  style: TextStyle(
+                    color: v370UiColor(context, _muted),
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            )
+          else
+            SizedBox(
+              height: 160,
+              width: double.infinity,
+              child: CustomPaint(
+                painter: _V370PeriodLinePainter(
+                  values: values,
+                  maximum: axisMaximum,
+                  color: v370UiColor(context, color),
+                  money: money,
+                  light: Theme.of(context).brightness == Brightness.light,
+                ),
+              ),
+            ),
+          if (maxValue > 0)
+            Padding(
+              padding: const EdgeInsets.only(left: 37, top: 5),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    dateLabel(startDate),
+                    style: TextStyle(
+                      color: v370UiColor(context, _muted),
+                      fontSize: 10,
+                    ),
+                  ),
+                  Text(
+                    dateLabel(today),
+                    style: TextStyle(
+                      color: v370UiColor(context, _muted),
+                      fontSize: 10,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 9),
+          V370Text(
+            money
+                ? 'Total cobrado: ${_money(values.fold<int>(0, (a, b) => a + b))}'
+                : 'Total de órdenes entregadas: ${values.fold<int>(0, (a, b) => a + b)}',
+            style: TextStyle(color: v370UiColor(context, _muted), fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _content(Map<String, Object> d) {
+    final states = d['states'] as List<Map<String, Object?>>;
+    final counts = <String, int>{
+      for (final row in states)
+        '${row['status']}': (row['total'] as num?)?.toInt() ?? 0,
+    };
+    final maximum = counts.values.fold<int>(0, (a, b) => a > b ? a : b);
+    final incoming = d['stockIn'] as int;
+    final outgoing = d['stockOut'] as int;
+    switch (_area) {
+      case 'General':
+        final finalized = d['finalizedPeriod'] as int;
+        final oldFinalized = d['previousFinalized'] as int;
+        final payments = d['payments'] as int;
+        final oldPayments = d['previousPayments'] as int;
+        final avg = d['avgRepairHours'] as double;
+        final avgLabel = avg < 0
+            ? '—'
+            : avg < 0.1
+            ? '${(avg * 60).round()} min'
+            : avg < 24
+            ? '${avg.toStringAsFixed(1)} h'
+            : '${(avg / 24).toStringAsFixed(1)} días';
+        return Column(
+          children: [
+            GridView.count(
+              crossAxisCount: 2,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              mainAxisExtent: 108,
+              mainAxisSpacing: 9,
+              crossAxisSpacing: 9,
+              children: [
+                _insightTile(
+                  'Órdenes activas',
+                  d['active'],
+                  'En proceso',
+                  color: v370UiColor(context, _cyan),
+                ),
+                _insightTile(
+                  'Finalizadas · $_days días',
+                  finalized,
+                  _periodChange(finalized, oldFinalized),
+                  positive: oldFinalized <= 0 || finalized == oldFinalized
+                      ? null
+                      : finalized > oldFinalized,
+                  color: v370UiColor(context, const Color(0xFF6BE6A0)),
+                ),
+                _insightTile(
+                  'Tiempo medio reparación',
+                  avgLabel,
+                  avg < 0
+                      ? 'Sin datos suficientes'
+                      : (Localizations.localeOf(context).languageCode == 'en'
+                            ? 'Minus known waits'
+                            : 'Menos bloqueos'),
+                  color: v370UiColor(context, const Color(0xFFB99AFF)),
+                ),
+                _insightTile(
+                  'Ingresos · $_days días',
+                  _moneyKpi(payments),
+                  _periodChange(payments, oldPayments),
+                  positive: oldPayments <= 0 || payments == oldPayments
+                      ? null
+                      : payments > oldPayments,
+                  color: v370UiColor(context, const Color(0xFFE8C76D)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            _generalDonut(d),
+            const SizedBox(height: 12),
+            _chartPanel(
+              title: 'Resumen de órdenes',
+              children: [
+                _summaryRow('Órdenes registradas', d['orders']),
+                _summaryRow('Pendientes de entrega', d['ready']),
+                _summaryRow('Entregadas', d['retired']),
+              ],
+            ),
+          ],
+        );
+      case 'Reparaciones':
+        return Column(
+          children: [
+            _tiles([
+              _tile(
+                'Órdenes registradas',
+                d['orders'],
+                explanation: 'Sin fecha de alta',
+              ),
+              _tile(
+                'Cambios de estado · $_days días',
+                d['transitions'],
+                color: v370UiColor(context, const Color(0xFFFFD166)),
+                current: d['transitions'] as int,
+                previous: d['previousTransitions'] as int,
+                neutralTrend: true,
+              ),
+            ]),
+            const SizedBox(height: 12),
+            _chartPanel(
+              title: 'Distribución actual por estado',
+              children: [
+                for (final entry in _statusColors.entries)
+                  _bar(
+                    _stateLabel(entry.key),
+                    counts[entry.key] ?? 0,
+                    maximum,
+                    entry.value,
+                  ),
+              ],
+            ),
+          ],
+        );
+      case 'Clientes':
+        final total = d['customers'] as int;
+        final attended = d['attendedCustomers'] as int;
+        return Column(
+          children: [
+            _tiles([
+              _tile(
+                'Clientes registrados',
+                total,
+                color: v370UiColor(context, const Color(0xFFC69AFF)),
+                explanation: 'Sin fecha de alta',
+              ),
+              _tile(
+                'Clientes con órdenes',
+                attended,
+                explanation: 'Sin fecha de primera orden',
+              ),
+            ]),
+            const SizedBox(height: 12),
+            _chartPanel(
+              title: 'Clientes con órdenes',
+              children: [
+                _bar(
+                  'Con órdenes',
+                  attended,
+                  total,
+                  v370UiColor(context, const Color(0xFFC69AFF)),
+                ),
+                _bar(
+                  'Sin órdenes',
+                  (total - attended).clamp(0, total),
+                  total,
+                  v370UiColor(context, const Color(0xFF729BFF)),
+                ),
+              ],
+            ),
+          ],
+        );
+      case 'Finanzas':
+        return Column(
+          children: [
+            _tiles([
+              _tile(
+                'Cobrado · $_days días',
+                _moneyKpi(d['payments'] as int),
+                color: v370UiColor(context, const Color(0xFF6BE6A0)),
+                current: d['payments'] as int,
+                previous: d['previousPayments'] as int,
+              ),
+              _tile(
+                'Presupuestos registrados',
+                d['budgets'],
+                color: v370UiColor(context, const Color(0xFFFFD166)),
+                explanation: 'Sin fecha de alta',
+              ),
+            ]),
+            const SizedBox(height: 12),
+            _dailyChart(
+              'Evolución de cobros · $_days días',
+              d['paymentsByDay'] as List<Map<String, Object?>>,
+              v370UiColor(context, const Color(0xFF6BE6A0)),
+              money: true,
+            ),
+          ],
+        );
+      case 'Inventario':
+        return Column(
+          children: [
+            _tiles([
+              _tile(
+                'Artículos en catálogo',
+                d['stock'],
+                explanation: 'Sin fecha de alta',
+              ),
+              _tile(
+                'Unidades existentes',
+                d['units'],
+                explanation:
+                    Localizations.localeOf(context).languageCode == 'en'
+                    ? 'Current stock'
+                    : 'Existencias actuales',
+              ),
+              _tile(
+                'Movimientos · $_days días',
+                d['movements'],
+                current: d['movements'] as int,
+                previous: d['previousMovements'] as int,
+                neutralTrend: true,
+              ),
+              _tile(
+                'Unidades ingresadas',
+                incoming,
+                color: v370UiColor(context, const Color(0xFF6BE6A0)),
+                current: incoming,
+                previous: d['previousStockIn'] as int,
+                neutralTrend: true,
+              ),
+            ]),
+            const SizedBox(height: 12),
+            _stockColumns(incoming, outgoing),
+          ],
+        );
+      default:
+        return Column(
+          children: [
+            _tiles([
+              _tile(
+                'Entregas · $_days días',
+                d['deliveredPeriod'],
+                color: v370UiColor(context, const Color(0xFF6BE6A0)),
+                current: d['deliveredPeriod'] as int,
+                previous: d['previousDeliveries'] as int,
+              ),
+              _tile(
+                'Cambios de estado · $_days días',
+                d['transitions'],
+                current: d['transitions'] as int,
+                previous: d['previousTransitions'] as int,
+                neutralTrend: true,
+              ),
+            ]),
+            const SizedBox(height: 12),
+            _dailyChart(
+              'Cantidad de órdenes entregadas por día · $_days días',
+              d['deliveriesByDay'] as List<Map<String, Object?>>,
+              v370UiColor(context, _cyan),
+            ),
+          ],
+        );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: v370UiColor(context, const Color(0xFF11151D)),
+    appBar: OrdenSocHeader(
+      title: const V370Text('Indicadores'),
+      showSectionMenu: false,
+    ),
+    body: FutureBuilder<Map<String, Object>>(
+      future: _data,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(
+            child: TextButton(
+              onPressed: _refresh,
+              child: const V370Text(
+                'No se pudieron leer los indicadores. Reintentar',
+              ),
+            ),
+          );
+        }
+        if (snapshot.connectionState != ConnectionState.done ||
+            !snapshot.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        return RefreshIndicator(
+          onRefresh: () async {
+            final next = _load();
+            setState(() => _data = next);
+            await next;
+          },
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+            children: [
+              V370Text(
+                'CENTRO DE GESTIÓN',
+                style: TextStyle(
+                  color: v370UiColor(context, _muted),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.7,
+                ),
+              ),
+              const SizedBox(height: 4),
+              V370Text(
+                'Resumen del taller',
+                style: TextStyle(
+                  color: v370UiColor(context, const Color(0xFFEAF0F5)),
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 15),
+              GridView.count(
+                crossAxisCount: 3,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                childAspectRatio: 1.28,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                children: [
+                  _selector('General', Icons.dashboard_outlined),
+                  _selector('Reparaciones', Icons.handyman_outlined),
+                  _selector('Clientes', Icons.people_outline),
+                  _selector('Finanzas', Icons.account_balance_wallet_outlined),
+                  _selector('Inventario', Icons.inventory_2_outlined),
+                  _selector('Productividad', Icons.insights_outlined),
+                ],
+              ),
+              const SizedBox(height: 14),
+              if (_area != 'Clientes')
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final days in [7, 30, 90])
+                      ChoiceChip(
+                        label: V370Text('$days días'),
+                        selected: _days == days,
+                        selectedColor: v370UiColor(
+                          context,
+                          const Color(0xFF16404A),
+                        ),
+                        labelStyle: TextStyle(
+                          color: _days == days
+                              ? v370UiColor(context, _cyan)
+                              : v370UiColor(context, _muted),
+                        ),
+                        onSelected: (_) => setState(() {
+                          _days = days;
+                          _data = _load();
+                        }),
+                      ),
+                  ],
+                ),
+              const SizedBox(height: 12),
+              V370Text(
+                _area == 'General' ? 'Resumen general' : _area,
+                style: TextStyle(
+                  color: v370UiColor(context, const Color(0xFFEAF0F5)),
+                  fontSize: 19,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 10),
+              _content(snapshot.requireData),
+              const SizedBox(height: 18),
+              V370Text(
+                'Los estados y las existencias reflejan valores actuales. '
+                'Los períodos afectan cobros, movimientos y entregas. '
+                'No se calcula rentabilidad ni productividad individual.',
+                style: TextStyle(
+                  color: v370UiColor(context, _muted),
+                  fontSize: 10,
+                  height: 1.4,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    ),
+  );
+}
+
+class _V370PeriodLinePainter extends CustomPainter {
+  final List<int> values;
+  final int maximum;
+  final Color color;
+  final bool money;
+  final bool light;
+  const _V370PeriodLinePainter({
+    required this.values,
+    required this.maximum,
+    required this.color,
+    this.money = false,
+    this.light = false,
+  });
+
+  String _shortMoney(int cents) {
+    final pesos = cents / 100;
+    if (pesos >= 1000000) return '\$${(pesos / 1000000).toStringAsFixed(1)} M';
+    if (pesos >= 1000) return '\$${(pesos / 1000).toStringAsFixed(0)} mil';
+    return '\$${pesos.toStringAsFixed(0)}';
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const left = 48.0;
+    const top = 9.0;
+    final right = size.width - 5;
+    final bottom = size.height - 12;
+    final width = right - left;
+    final height = bottom - top;
+    final grid = Paint()
+      ..color = (light ? const Color(0xffcbd5e1) : const Color(0xFF34414F))
+      ..strokeWidth = 1;
+    final steps = maximum <= 4 ? maximum : 4;
+    for (var i = 0; i <= steps; i++) {
+      final value = maximum * i ~/ steps;
+      final y = bottom - height * i / steps;
+      canvas.drawLine(Offset(left, y), Offset(right, y), grid);
+      final label = TextPainter(
+        text: TextSpan(
+          text: money ? _shortMoney(value) : '$value',
+          style: TextStyle(
+            color: light ? const Color(0xff566477) : const Color(0xFFAAB6C3),
+            fontSize: 10,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      label.paint(canvas, Offset(left - 7 - label.width, y - label.height / 2));
+    }
+    if (values.isEmpty || maximum <= 0) return;
+    final path = Path();
+    for (var i = 0; i < values.length; i++) {
+      final x = values.length == 1
+          ? left + width / 2
+          : left + width * i / (values.length - 1);
+      final y = bottom - values[i] / maximum * height;
+      if (i == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = color
+        ..strokeWidth = 2.5
+        ..style = PaintingStyle.stroke
+        ..strokeJoin = StrokeJoin.round
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _V370PeriodLinePainter old) =>
+      old.values.toString() != values.toString() ||
+      old.maximum != maximum ||
+      old.color != color ||
+      old.money != money ||
+      old.light != light;
+}
+
+class _V370DonutSlice {
+  final String label;
+  final int count;
+  final Color color;
+  const _V370DonutSlice(this.label, this.count, this.color);
+}
+
+class _V370GeneralDonutPainter extends CustomPainter {
+  final List<_V370DonutSlice> slices;
+  final bool light;
+  const _V370GeneralDonutPainter(this.slices, this.light);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Rect.fromLTWH(9, 9, size.width - 18, size.height - 18);
+    final base = Paint()
+      ..color = (light ? const Color(0xffcbd5e1) : const Color(0xFF34414F))
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 22;
+    canvas.drawArc(rect, 0, 2 * math.pi, false, base);
+    final total = slices.fold<int>(0, (sum, slice) => sum + slice.count);
+    if (total <= 0) return;
+    var start = -math.pi / 2;
+    for (final slice in slices) {
+      if (slice.count <= 0) continue;
+      final sweep = 2 * math.pi * slice.count / total;
+      final paint = Paint()
+        ..color = slice.color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 22
+        ..strokeCap = StrokeCap.butt;
+      canvas.drawArc(rect, start, sweep, false, paint);
+      start += sweep;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _V370GeneralDonutPainter old) => true;
+}
+
+Future<void> v370SyncWorkshopReminders() async {
+  try {
+    const storage = FlutterSecureStorage();
+
+    final language = await storage.read(key: 'v370_ui_language_v1');
+
+    final english = language == 'en';
+
+    await V370ReminderSync.instance.synchronize(
+      english: english,
+      loadCandidates: () async {
+        final prefs = await V370NotificationPreferences.instance.load();
+
+        final orders = await _readOrders();
+
+        final candidates = <V370ReminderCandidate>[];
+
+        final coordinator = V370ReminderCoordinator.instance;
+        final now = DateTime.now();
+
+        for (final order in orders) {
+          final status = _normalizarEstadoOrden(order['status'] as String);
+
+          candidates.addAll(
+            coordinator.buildCandidates(
+              order,
+              prefs,
+              normalizedStatus: status,
+              english: english,
+              now: now,
+            ),
+          );
+        }
+
+        return candidates;
+      },
+    );
+
+    debugPrint('v370: recordatorios sincronizados.');
+  } catch (error, stack) {
+    debugPrint('v370 recordatorios: $error');
+    debugPrintStack(stackTrace: stack);
+  }
+}
+
+Future<void> _addPickupMinutes(Database db) async {
+  await db.execute(
+    'ALTER TABLE work_orders ADD COLUMN pickup_minutes INTEGER '
+    'CHECK (pickup_minutes IS NULL OR '
+    '(pickup_minutes >= 0 AND pickup_minutes < 1440))',
+  );
+}

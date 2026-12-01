@@ -27,8 +27,8 @@ Future<List<Map<String, Object?>>> readFrpOpenOrders(int deviceId) async {
   return db.query(
     'work_orders',
     columns: ['code', 'status', 'frp_method'],
-    where: 'device_id = ? AND status <> ?',
-    whereArgs: [deviceId, 'Retirado'],
+    where: 'device_id = ? AND status NOT IN (?, ?)',
+    whereArgs: [deviceId, 'Retirado', 'Cancelado'],
     orderBy: 'id DESC',
   );
 }
@@ -50,7 +50,7 @@ Future<void> _writeDeviceFrp(
 }
 
 void _frpMessage(BuildContext context, String message) {
-  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: V370Text(message)));
 }
 
 Future<bool> _confirmFrpDelete(
@@ -61,16 +61,16 @@ Future<bool> _confirmFrpDelete(
   return await showDialog<bool>(
         context: context,
         builder: (dialog) => AlertDialog(
-          title: Text(title),
-          content: Text(message),
+          title: V370Text(title),
+          content: V370Text(message),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialog).pop(false),
-              child: const Text('Cancelar'),
+              child: const V370Text('Cancelar'),
             ),
             FilledButton(
               onPressed: () => Navigator.of(dialog).pop(true),
-              child: const Text('Eliminar'),
+              child: V370Text('Eliminar', style: TextStyle(color: Theme.of(context).brightness == Brightness.light ? Theme.of(context).colorScheme.onPrimary : const Color(0xFFFF6675))),
             ),
           ],
         ),
@@ -117,16 +117,16 @@ class _OrderFrpMethodTileState extends State<_OrderFrpMethodTile> {
         next = await showDialog<String>(
           context: context,
           builder: (dialog) => SimpleDialog(
-            title: const Text('Método FRP a utilizar'),
+            title: const V370Text('Método FRP a utilizar'),
             children: [
               for (final method in frpMethods)
                 SimpleDialogOption(
                   onPressed: () => Navigator.of(dialog).pop(method),
-                  child: Text(method),
+                  child: V370Text(method),
                 ),
               SimpleDialogOption(
                 onPressed: () => Navigator.of(dialog).pop(),
-                child: const Text('Cancelar'),
+                child: const V370Text('Cancelar'),
               ),
             ],
           ),
@@ -156,6 +156,7 @@ class _OrderFrpMethodTileState extends State<_OrderFrpMethodTile> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return FutureBuilder<String?>(
       future: _method,
       builder: (context, snapshot) {
@@ -164,32 +165,32 @@ class _OrderFrpMethodTileState extends State<_OrderFrpMethodTile> {
         }
         if (snapshot.hasError) {
           return ListTile(
-            title: const Text('No se pudo leer el método FRP'),
+            title: const V370Text('No se pudo leer el método FRP'),
             trailing: IconButton(
-              tooltip: 'Reintentar',
+              tooltip: v370UiNullable('Reintentar'),
               onPressed: () => setState(() => _method = _load()),
-              icon: const Icon(Icons.refresh),
+              icon: const V370Icon(Icons.refresh),
             ),
           );
         }
         final method = snapshot.data;
         return ListTile(
-          title: const Text('Método FRP a utilizar'),
-          subtitle: Text(method ?? 'Sin seleccionar'),
+          title: const V370Text('Método FRP a utilizar'),
+          subtitle: V370Text(method ?? 'Sin seleccionar'),
           trailing: Wrap(
             children: [
               IconButton(
-                tooltip: method == null
+                tooltip: v370UiNullable(method == null
                     ? 'Agregar método FRP'
-                    : 'Editar método FRP',
+                    : 'Editar método FRP'),
                 onPressed: _busy ? null : () => _update(method, remove: false),
-                icon: Icon(method == null ? Icons.add : Icons.edit_outlined),
+                icon: V370Icon(method == null ? Icons.add : Icons.edit_outlined),
               ),
               if (method != null)
                 IconButton(
-                  tooltip: 'Quitar método FRP de la orden',
+                  tooltip: v370UiNullable('Quitar método FRP de la orden'),
                   onPressed: _busy ? null : () => _update(method, remove: true),
-                  icon: const Icon(Icons.delete_outline),
+                  icon: const V370Icon(Icons.delete_outline, color: Color(0xFFFF6675)),
                 ),
             ],
           ),
@@ -341,10 +342,11 @@ class _FrpPhoneFormState extends State<_FrpPhoneForm> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final adding = !widget.pending;
     return AlertDialog(
       scrollable: true,
-      title: Text(adding ? 'Agregar teléfono' : 'Asignar a un cliente'),
+      title: V370Text(adding ? 'Agregar teléfono' : 'Asignar a un cliente'),
       content: Form(
         key: _form,
         child: Column(
@@ -356,7 +358,7 @@ class _FrpPhoneFormState extends State<_FrpPhoneForm> {
                 TextFormField(
                   initialValue: _device[field.key],
                   enabled: !_saving,
-                  decoration: InputDecoration(labelText: field.value),
+                  decoration: InputDecoration(labelText: v370UiNullable(field.value)),
                   onChanged: (value) => _device[field.key] = value,
                   validator: (value) {
                     if ((field.key == 'brand' || field.key == 'model') &&
@@ -370,11 +372,11 @@ class _FrpPhoneFormState extends State<_FrpPhoneForm> {
             ],
             DropdownButtonFormField<int>(
               isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Guardar con'),
+              decoration:  InputDecoration(labelText: v370UiNullable('Guardar con')),
               items: [
                 if (adding)
-                  const DropdownMenuItem(value: 0, child: Text('Sin cliente')),
-                const DropdownMenuItem(value: -1, child: Text('Crear cliente')),
+                  const DropdownMenuItem(value: 0, child: V370Text('Sin cliente')),
+                const DropdownMenuItem(value: -1, child: V370Text('Crear cliente')),
                 for (final customer in widget.customers)
                   DropdownMenuItem(
                     value: customer['id'] as int,
@@ -387,41 +389,41 @@ class _FrpPhoneFormState extends State<_FrpPhoneForm> {
               onChanged: _saving
                   ? null
                   : (value) => setState(() => _destination = value),
-              validator: (value) => value == null ? 'Elegí una opción.' : null,
+              validator: (value) => value == null ? v370UiLabel('Elegí una opción.') : null,
             ),
             if (_destination == -1) ...[
               TextFormField(
                 initialValue: _name,
                 enabled: !_saving,
-                decoration: const InputDecoration(
-                  labelText: 'Nombre del cliente',
+                decoration:  InputDecoration(
+                  labelText: v370UiNullable('Nombre del cliente'),
                 ),
                 onChanged: (value) => _name = value,
                 validator: (value) =>
-                    (value ?? '').trim().isEmpty ? 'Completá el nombre.' : null,
+                    (value ?? '').trim().isEmpty ? v370UiLabel('Completá el nombre.') : null,
               ),
               TextFormField(
                 initialValue: _phone,
                 enabled: !_saving,
-                decoration: const InputDecoration(
-                  labelText: 'Teléfono (opcional)',
+                decoration:  InputDecoration(
+                  labelText: v370UiNullable('Teléfono (opcional)'),
                 ),
                 keyboardType: TextInputType.phone,
                 onChanged: (value) => _phone = value,
               ),
             ],
-            if (_error != null) Text(_error!),
+            if (_error != null) V370Text(_error!),
           ],
         ),
       ),
       actions: [
         TextButton(
           onPressed: _saving ? null : () => Navigator.of(context).pop(),
-          child: const Text('Cancelar'),
+          child: const V370Text('Cancelar'),
         ),
         FilledButton(
           onPressed: _saving ? null : _save,
-          child: Text(_saving ? 'Guardando…' : 'Guardar'),
+          child: V370Text(_saving ? 'Guardando…' : 'Guardar'),
         ),
       ],
     );
@@ -477,10 +479,11 @@ class _FrpPendingDevicesPageState extends State<FrpPendingDevicesPage> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
-        title: const Text('Equipos sin cliente'),
+        title: const V370Text('Equipos sin cliente'),
         showBackButton: true,
         showSectionMenu: false,
       ),
@@ -491,7 +494,7 @@ class _FrpPendingDevicesPageState extends State<FrpPendingDevicesPage> {
             return Center(
               child: OutlinedButton(
                 onPressed: () => setState(() => _rows = _load()),
-                child: const Text(
+                child: const V370Text(
                   'No se pudieron leer los equipos. Reintentar',
                 ),
               ),
@@ -502,7 +505,7 @@ class _FrpPendingDevicesPageState extends State<FrpPendingDevicesPage> {
             return const Center(child: CircularProgressIndicator());
           }
           if (rows.isEmpty) {
-            return const Center(child: Text('No hay equipos sin cliente.'));
+            return const Center(child: V370Text('No hay equipos sin cliente.'));
           }
           return ListView(
             padding: const EdgeInsets.all(16),
@@ -520,12 +523,12 @@ class _FrpPendingDevicesPageState extends State<FrpPendingDevicesPage> {
                             context: context,
                             builder: (dialog) => AlertDialog(
                               scrollable: true,
-                              title: const Text('Ficha del equipo'),
+                              title: const V370Text('Ficha del equipo'),
                               content: _DeviceFrpDetails(ficha: row),
                               actions: [
                                 TextButton(
                                   onPressed: () => Navigator.of(dialog).pop(),
-                                  child: const Text('Cerrar'),
+                                  child: const V370Text('Cerrar'),
                                 ),
                               ],
                             ),
@@ -533,18 +536,18 @@ class _FrpPendingDevicesPageState extends State<FrpPendingDevicesPage> {
                     trailing: Wrap(
                       children: [
                         IconButton(
-                          tooltip: 'Asignar a un cliente',
+                          tooltip: v370UiNullable('Asignar a un cliente'),
                           onPressed: _busy
                               ? null
                               : () => _act(row, remove: false),
-                          icon: const Icon(Icons.person_add_outlined),
+                          icon: const V370Icon(Icons.person_add_outlined),
                         ),
                         IconButton(
-                          tooltip: 'Eliminar equipo sin cliente',
+                          tooltip: v370UiNullable('Eliminar equipo sin cliente'),
                           onPressed: _busy
                               ? null
                               : () => _act(row, remove: true),
-                          icon: const Icon(Icons.delete_outline),
+                          icon: const V370Icon(Icons.delete_outline, color: Color(0xFFFF6675)),
                         ),
                       ],
                     ),

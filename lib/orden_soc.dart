@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'v370_icon_colors.dart';
+import 'v370_localization.dart';
+import 'velo_azul.dart';
 
 /// Piloto C3: encabezado en dos filas, chip centrado y reflejos blanco/púrpura.
 class OrdenSocBackdrop extends StatefulWidget {
@@ -39,11 +41,13 @@ class _OrdenSocBackdropState extends State<OrdenSocBackdrop>
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final theme = Theme.of(context);
+    final light = theme.brightness == Brightness.light;
     // Transparencia local a la orden para dejar pasar las pistas del fondo.
     final card = theme.cardTheme.color ?? theme.colorScheme.surfaceContainerLow;
     return ColoredBox(
-      color: const Color(0xff11151d),
+      color: light ? theme.colorScheme.surface : const Color(0xff11151d),
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -54,6 +58,7 @@ class _OrdenSocBackdropState extends State<OrdenSocBackdrop>
                   painter: _SocPainter(
                     _cycle,
                     MediaQuery.paddingOf(context).top,
+                    light,
                   ),
                 ),
               ),
@@ -97,11 +102,7 @@ class OrdenSocHeader extends AppBar {
          surfaceTintColor: surfaceTintColor ?? Colors.transparent,
          elevation: elevation ?? 0,
          scrolledUnderElevation: scrolledUnderElevation ?? 0,
-         systemOverlayStyle: const SystemUiOverlayStyle(
-           statusBarColor: Colors.transparent,
-           statusBarIconBrightness: Brightness.light,
-           statusBarBrightness: Brightness.dark,
-         ),
+
          title: const Padding(
            padding: EdgeInsets.only(top: 14),
            child: _V370LogoInicio(),
@@ -114,14 +115,14 @@ class OrdenSocHeader extends AppBar {
                children: [
                  ...?headerActions,
                  if (headerActions == null)
-                   IconButton(
-                     tooltip: onSearch == null
-                         ? 'Búsqueda global · pendiente de conectar'
-                         : 'Buscar',
+                   Builder(builder: (context) => IconButton(
+                     tooltip: v370UiNullable(onSearch == null
+                         ? v370Tr(context, 'Búsqueda global · pendiente de conectar')
+                         : v370Tr(context, 'Buscar')),
                      onPressed: onSearch,
                      disabledColor: const Color(0xffaeb8c5),
-                     icon: const Icon(Icons.search, size: 21),
-                   ),
+                     icon: const V370Icon(Icons.search, size: 21),
+                   )),
                  V370Campana(onPressed: onNotifications),
                ],
              ),
@@ -160,6 +161,7 @@ class _SocBrand extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final scale = MediaQuery.sizeOf(context).width / 360;
     final onHome = SocHomeScope.maybeOf(context)?.onHome;
     return Tooltip(
@@ -180,6 +182,8 @@ class _SocBrand extends StatelessWidget {
                 fit: BoxFit.contain,
                 gaplessPlayback: true,
                 excludeFromSemantics: true,
+                color: Theme.of(context).brightness == Brightness.light ? const Color(0xff334155) : null,
+                colorBlendMode: BlendMode.srcIn,
               ),
             ),
           ),
@@ -203,20 +207,21 @@ class _OrderSectionRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final buttons = actions.whereType<IconButton>().toList();
     return Container(
       height: 54,
       margin: const EdgeInsets.symmetric(horizontal: 4),
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: Color(0xff28313c))),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: v370UiColor(context, const Color(0xff28313c)))),
       ),
       child: Row(
         children: [
           if (showBackButton)
             IconButton(
-              tooltip: 'Volver',
+              tooltip: v370Tr(context, 'Volver'),
               onPressed: () => Navigator.of(context).maybePop(),
-              icon: const Icon(Icons.arrow_back, color: Color(0xffd9e0eb)),
+              icon: const V370Icon(Icons.arrow_back, color: Color(0xffd9e0eb)),
             )
           else
             const SizedBox(width: 12),
@@ -228,15 +233,15 @@ class _OrderSectionRow extends StatelessWidget {
                 DefaultTextStyle(
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
-                    color: Color(0xffedf1f6),
+                    color: v370UiColor(context, const Color(0xffedf1f6)),
                   ),
                   child: title ?? const SizedBox.shrink(),
                 ),
                 const SizedBox(height: 6),
-                Container(width: 28, height: 2, color: const Color(0xff4acbe4)),
+                Container(width: 28, height: 2, color: v370UiColor(context, const Color(0xff4acbe4))),
               ],
             ),
           ),
@@ -245,8 +250,8 @@ class _OrderSectionRow extends StatelessWidget {
             if (action is! IconButton && action is! SizedBox) action,
           if (showSectionMenu && buttons.isNotEmpty)
             PopupMenuButton<int>(
-              tooltip: 'Acciones',
-              icon: const Icon(Icons.more_vert, size: 21),
+              tooltip: v370Tr(context, 'Acciones'),
+              icon: const V370Icon(Icons.more_vert, size: 21),
               onSelected: (index) => buttons[index].onPressed?.call(),
               itemBuilder: (_) => [
                 for (var i = 0; i < buttons.length; i++)
@@ -258,7 +263,7 @@ class _OrderSectionRow extends StatelessWidget {
                         buttons[i].icon,
                         const SizedBox(width: 12),
                         Flexible(
-                          child: Text(buttons[i].tooltip ?? 'Acción ${i + 1}'),
+                          child: V370Text(buttons[i].tooltip == null ? '${v370Tr(context, 'Acción')} ${i + 1}' : v370Tr(context, buttons[i].tooltip!)),
                         ),
                       ],
                     ),
@@ -272,7 +277,8 @@ class _OrderSectionRow extends StatelessWidget {
 }
 
 class _SocPainter extends CustomPainter {
-  _SocPainter(this.cycle, this.topInset) : super(repaint: cycle);
+  _SocPainter(this.cycle, this.topInset, this.light) : super(repaint: cycle);
+  final bool light;
   final Animation<double> cycle;
   final double topInset;
 
@@ -386,7 +392,9 @@ class _SocPainter extends CustomPainter {
       for (final ray in _rays) {
         final metric = ray.metric;
         if (level > 0) {
-          final color = ray.purple ? _purple : _white;
+          final color = light
+              ? (ray.purple ? const Color(0xff7650a6) : const Color(0xff328ba5))
+              : (ray.purple ? _purple : _white);
           final gain = !ray.purple && ray.bottom ? 1.155 : 1.0;
           final alpha =
               (ray.purple ? .58 : .50) *
@@ -394,13 +402,13 @@ class _SocPainter extends CustomPainter {
               gain *
               level *
               band.dim *
-              (ray.purple ? _purpleGain : 1.0);
+              (ray.purple ? _purpleGain : 1.0) * (light ? 1.45 : 1.0);
           final reach = (5 + _speed * t).clamp(0.0, metric.length).toDouble();
           canvas.drawPath(
             metric.extractPath(0, reach),
             stroke
               ..strokeWidth = .75
-              ..color = color.withValues(alpha: alpha),
+              ..color = color.withValues(alpha: alpha.clamp(0.0, 1.0).toDouble()),
           );
           final center = metric.getTangentForOffset(reach)?.position;
           if (center != null &&
@@ -417,7 +425,7 @@ class _SocPainter extends CustomPainter {
           metric.extractPath(0, 5 * _chipScale),
           stroke
             ..strokeWidth = .8
-            ..color = const Color(0xff5c6878),
+            ..color = (light ? const Color(0xffa4b5c7) : const Color(0xff5c6878)),
         );
       }
       canvas.restore();
@@ -433,7 +441,7 @@ class _SocPainter extends CustomPainter {
       ..lineTo(remateAbajo, remateAlto)
       ..lineTo(0, remateAlto)
       ..close();
-    canvas.drawPath(remate, Paint()..color = const Color(0xff222832));
+    canvas.drawPath(remate, Paint()..color = (light ? const Color(0xffe8edf4) : const Color(0xff222832)));
     canvas.drawPath(
       Path()
         ..moveTo(0, remateAlto)
@@ -441,7 +449,7 @@ class _SocPainter extends CustomPainter {
         ..lineTo(remateArriba, 0),
       stroke
         ..strokeWidth = .7
-        ..color = const Color(0xff333c49),
+        ..color = (light ? const Color(0xffcdd7e3) : const Color(0xff333c49)),
     );
     final rect = Rect.fromLTWH(
       _chipLeft * sx,
@@ -450,23 +458,23 @@ class _SocPainter extends CustomPainter {
       _chipHeight,
     );
     final body = RRect.fromRectAndRadius(rect, const Radius.circular(5));
-    canvas.drawRRect(body, Paint()..color = const Color(0xff262e39));
+    canvas.drawRRect(body, Paint()..color = (light ? const Color(0xffe2e8f0) : const Color(0xff262e39)));
     canvas.drawRRect(
       body,
       stroke
         ..strokeWidth = .8
-        ..color = const Color(0xff8997a9),
+        ..color = (light ? const Color(0xff9aaabc) : const Color(0xff8997a9)),
     );
     final inner = RRect.fromRectAndRadius(
       rect.deflate(4),
       const Radius.circular(3),
     );
-    canvas.drawRRect(inner, Paint()..color = const Color(0xff1a222c));
+    canvas.drawRRect(inner, Paint()..color = (light ? const Color(0xfff7f9fc) : const Color(0xff1a222c)));
     canvas.drawRRect(
       inner,
       stroke
         ..strokeWidth = .6
-        ..color = const Color(0xff445064),
+        ..color = (light ? const Color(0xffb3c2d2) : const Color(0xff445064)),
     );
 
     final upper = _pulse(t - (_chipTop - 5) / _speed);
@@ -491,9 +499,9 @@ class _SocPainter extends CustomPainter {
           start,
           end,
           [
-            _edgePurple.withValues(alpha: .32 * intensity),
-            _edgePurple.withValues(alpha: .08 * intensity),
-            _edgePurple.withValues(alpha: 0),
+            (light ? const Color(0xff7650a6) : _edgePurple).withValues(alpha: .32 * intensity),
+            (light ? const Color(0xff7650a6) : _edgePurple).withValues(alpha: .08 * intensity),
+            (light ? const Color(0xff7650a6) : _edgePurple).withValues(alpha: 0),
           ],
           [0, .25, 1],
         ),
@@ -502,7 +510,7 @@ class _SocPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _SocPainter oldDelegate) =>
-      oldDelegate.cycle != cycle || oldDelegate.topInset != topInset;
+      oldDelegate.cycle != cycle || oldDelegate.topInset != topInset || oldDelegate.light != light;
 }
 
 class V370Campana extends StatelessWidget {
@@ -512,9 +520,10 @@ class V370Campana extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return IconButton(
-      tooltip: 'Consultas recibidas',
-      icon: const Icon(Icons.notifications_none, size: 21),
+      tooltip: v370Tr(context, 'Consultas recibidas'),
+      icon: const V370Icon(Icons.notifications_none, size: 21),
       onPressed:
           onPressed ??
           () => Navigator.of(context).push<void>(
@@ -529,20 +538,21 @@ class _ConsultasWebPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
-        title: const Text('Consultas recibidas'),
+        title: const V370Text('Consultas recibidas'),
         headerActions: const [],
         showSectionMenu: false,
         onNotifications: () => ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Ya estás en Consultas recibidas.')),
+          const SnackBar(content: V370Text('Ya estás en Consultas recibidas.')),
         ),
       ),
       body: const Center(
         child: Padding(
           padding: EdgeInsets.all(24),
-          child: Text(
+          child: V370Text(
             'La conexión con las consultas de la web está pendiente.',
             textAlign: TextAlign.center,
           ),
@@ -557,9 +567,10 @@ class _V370LogoInicio extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final inicio = context.dependOnInheritedWidgetOfExactType<SocHomeScope>();
     return IconButton(
-      tooltip: 'Ir a Inicio',
+      tooltip: v370Tr(context, 'Ir a Inicio'),
       onPressed: inicio?.onHome,
       padding: EdgeInsets.zero,
       icon: const _SocBrand(),

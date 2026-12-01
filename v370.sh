@@ -25,7 +25,7 @@ for ((intento = 1; intento <= 60; intento++)); do
   arranque=$("$ADB" -s "$DEVICE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
   if [[ "$arranque" == '1' ]]; then
     echo 'Android listo. Ejecutando v370...'
-    flutter run -d "$DEVICE"
+    flutter run  -d "$DEVICE"
     exit $?
   fi
   sleep 5

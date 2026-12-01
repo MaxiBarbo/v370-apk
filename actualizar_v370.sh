@@ -22,9 +22,9 @@ flutter build apk --debug
 apk="$(cygpath -w "$PWD/build/app/outputs/flutter-apk/app-debug.apk")"
 
 echo 'Actualizando v370 en el Galaxy S22...'
-"$ADB" -s "$telefono" install -r "$apk"
+"$ADB" -s "$telefono" install --no-streaming -r "$apk"
 
 if [[ -n "$emulador" ]]; then
   echo 'Actualizando v370 en el emulador...'
-  "$ADB" -s "$emulador" install -r "$apk"
+  "$ADB" -s "$emulador" install --no-streaming -r "$apk"
 fi

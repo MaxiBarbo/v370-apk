@@ -64,12 +64,12 @@ Future<void> _savePaidOrder(
   }
 
   final agreed = finance.agreed;
-  if (agreed == null || finance.received > agreed) {
+  if (agreed == null) {
     throw StateError('Revisá el total acordado y los pagos de la orden.');
   }
   final balance = agreed - finance.received;
   final now = DateTime.now().millisecondsSinceEpoch;
-  final paymentId = balance == 0
+  final paymentId = balance <= 0
       ? null
       : await _insertOrderPayment(
           txn,
@@ -85,7 +85,14 @@ Future<void> _savePaidOrder(
   });
 }
 
+Future<void> _clearPaidMarker(Transaction txn, int orderId) async {
+  // A financial correction invalidates confirmation, not the actual payment.
+  await txn.delete('paid_orders', where: 'order_id = ?', whereArgs: [orderId]);
+}
+
 typedef _OrderFinance = ({
+  int partsQuoted,
+  int otherQuoted,
   bool paid,
   int id,
   String status,
@@ -107,8 +114,9 @@ Future<_OrderFinance> _readOrderFinance(
     SELECT o.id, o.status, o.agreed_cents, b.validity_days, b.warranty, b.notes,
            EXISTS(SELECT 1 FROM paid_orders WHERE order_id = o.id) AS paid,
 
-           (SELECT SUM(i.amount_cents) FROM budget_items i
-            WHERE i.budget_id = b.id) AS quoted_cents,
+           CASE WHEN b.id IS NULL THEN NULL ELSE COALESCE((SELECT SUM(i.amount_cents) FROM budget_items i WHERE i.budget_id = b.id),0) END AS quoted_cents,
+           COALESCE((SELECT SUM(i.amount_cents) FROM budget_items i WHERE i.budget_id = b.id AND i.stock_item_id IS NOT NULL),0) AS parts_quoted,
+           COALESCE((SELECT SUM(i.amount_cents) FROM budget_items i WHERE i.budget_id = b.id AND i.stock_item_id IS NULL),0) AS other_quoted,
            COALESCE(p.received, 0) AS received,
            COALESCE(p.deposits, 0) AS deposits
     FROM work_orders o
@@ -126,6 +134,8 @@ Future<_OrderFinance> _readOrderFinance(
   final row = rows.single;
   return (
     paid: row['paid'] == 1,
+    partsQuoted: row['parts_quoted'] as int,
+    otherQuoted: row['other_quoted'] as int,
     id: row['id'] as int,
 
     status: row['status'] as String,
@@ -195,11 +205,12 @@ class WorkshopIncomeLink extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     return Card(
       child: ListTile(
-        leading: const Icon(Icons.payments_outlined),
-        title: const Text('Ingresos'),
-        trailing: const Icon(Icons.chevron_right),
+        leading: const V370Icon(Icons.payments_outlined),
+        title: const V370Text('Ingresos'),
+        trailing: const V370Icon(Icons.chevron_right),
         onTap: () => Navigator.of(context)
             .push(MaterialPageRoute<void>(builder: (_) => const _IncomePage())),
       ),
@@ -355,7 +366,7 @@ class _IncomePageState extends State<_IncomePage> {
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo abrir la orden.')),
+        const SnackBar(content: V370Text('No se pudo abrir la orden.')),
       );
     }
   }
@@ -377,7 +388,7 @@ class _IncomePageState extends State<_IncomePage> {
     return Card(
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
-      color: const Color(0xff22272f),
+      color: v370UiColor(context, const Color(0xff22272f)),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
         side: BorderSide(color: accent),
@@ -389,12 +400,12 @@ class _IncomePageState extends State<_IncomePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(icon, color: accent),
+              V370Icon(icon, color: accent),
               const SizedBox(height: 6),
-              Text(title, style: theme.textTheme.titleSmall),
+              V370Text(title, style: theme.textTheme.titleSmall),
               Text(amount, style: theme.textTheme.titleLarge),
               if (detail != null)
-                Text(detail, style: theme.textTheme.bodySmall),
+                V370Text(detail, style: theme.textTheme.bodySmall),
             ],
           ),
         ),
@@ -404,11 +415,12 @@ class _IncomePageState extends State<_IncomePage> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final theme = Theme.of(context);
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
-        title: const Text('Ingresos'),
+        title: const V370Text('Ingresos'),
         showSectionMenu: false,
       ),
       body: ListView(
@@ -431,7 +443,7 @@ class _IncomePageState extends State<_IncomePage> {
                     'Órdenes por cobrar',
                     data == null ? '—' : _money(data.outstanding),
                     Icons.receipt_long_outlined,
-                    const Color(0xff10d9ef),
+                    v370UiColor(context, const Color(0xff10d9ef)),
                     'Por cobrar',
                     detail: data == null
                         ? null
@@ -443,7 +455,7 @@ class _IncomePageState extends State<_IncomePage> {
                     'Señas de órdenes abiertas',
                     data == null ? '—' : _money(data.deposits),
                     Icons.sell_outlined,
-                    const Color(0xffdba8ed),
+                    v370UiColor(context, const Color(0xffdba8ed)),
                     'Señas',
                   ),
                 ],
@@ -456,15 +468,15 @@ class _IncomePageState extends State<_IncomePage> {
             children: [
               for (final view in ['Por cobrar', 'Señas', 'Movimientos'])
                 ChoiceChip(
-                  label: Text(view),
+                  label: V370Text(view),
                   selected: _view == view,
-                  selectedColor: const Color(0xff263943),
+                  selectedColor: v370UiColor(context, const Color(0xff263943)),
                   side: BorderSide(
                     color: _view != view
-                        ? const Color(0xff454b55)
+                        ? v370UiColor(context, const Color(0xff454b55))
                         : view == 'Señas'
-                        ? const Color(0xffdba8ed)
-                        : const Color(0xff10d9ef),
+                        ? v370UiColor(context, const Color(0xffdba8ed))
+                        : v370UiColor(context, const Color(0xff10d9ef)),
                   ),
                   onSelected: (_) => _selectView(view),
                 ),
@@ -476,7 +488,7 @@ class _IncomePageState extends State<_IncomePage> {
               children: [
                 for (final period in ['Hoy', 'Este mes', 'Rango'])
                   ChoiceChip(
-                    label: Text(period),
+                    label: V370Text(period),
                     selected: _period == period,
                     onSelected: (_) => _setPeriod(period),
                   ),
@@ -489,7 +501,7 @@ class _IncomePageState extends State<_IncomePage> {
             FutureBuilder(
               future: _data,
               builder: (context, snapshot) => ListTile(
-                title: const Text('Cobrado en el período'),
+                title: const V370Text('Cobrado en el período'),
                 trailing: Text(
                   snapshot.connectionState == ConnectionState.done &&
                           snapshot.hasData
@@ -500,9 +512,9 @@ class _IncomePageState extends State<_IncomePage> {
             ),
           ],
           TextField(
-            decoration: const InputDecoration(
-              prefixIcon: Icon(Icons.search),
-              labelText: 'Buscar cliente u orden',
+            decoration:  InputDecoration(
+              prefixIcon: V370Icon(Icons.search),
+              labelText: v370UiNullable('Buscar cliente u orden'),
               border: OutlineInputBorder(),
             ),
             onChanged: (value) => setState(() {
@@ -520,14 +532,14 @@ class _IncomePageState extends State<_IncomePage> {
               if (snapshot.hasError) {
                 return OutlinedButton(
                   onPressed: () => setState(_refresh),
-                  child: const Text(
+                  child: const V370Text(
                     'No se pudieron cargar los ingresos. Reintentar',
                   ),
                 );
               }
               final rows = snapshot.requireData.rows;
               if (rows.isEmpty) {
-                return Text(switch (_view) {
+                return V370Text(switch (_view) {
                   'Por cobrar' => 'Sin órdenes pendientes para esta búsqueda.',
                   'Señas' =>
                     'Sin señas de órdenes abiertas para esta búsqueda.',
@@ -540,7 +552,7 @@ class _IncomePageState extends State<_IncomePage> {
                     Card(
                       child: ListTile(
                         title: Text(row['name'] as String),
-                        subtitle: Text(
+                        subtitle: V370Text(
                           _view == 'Por cobrar'
                               ? row['code'] as String
                               : '${row['code']} · ${row['is_deposit'] == 1 ? 'Seña' : 'Cobro'}\n'
@@ -562,7 +574,7 @@ class _IncomePageState extends State<_IncomePage> {
                             _page--;
                             _data = _load();
                           }),
-                          child: const Text('Anterior'),
+                          child: const V370Text('Anterior'),
                         ),
                       if (rows.length > _pageSize)
                         TextButton(
@@ -570,7 +582,7 @@ class _IncomePageState extends State<_IncomePage> {
                             _page++;
                             _data = _load();
                           }),
-                          child: const Text('Siguiente'),
+                          child: const V370Text('Siguiente'),
                         ),
                     ],
                   ),

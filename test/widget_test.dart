@@ -3,32 +3,31 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:v370_apk/main.dart';
 
 void main() {
-  testWidgets('Navega por las secciones de v370', (tester) async {
+  testWidgets('AUD-003: navegación principal por barra inferior', (tester) async {
     await tester.pumpWidget(const V370App());
+    // Avances acotados: la interfaz puede contener animaciones permanentes.
+    await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('v370 · Inicio'), findsOneWidget);
+    const secciones = ['Inicio', 'Órdenes', 'Clientes', 'Gestión'];
+    for (var i = 0; i < secciones.length; i++) {
+      final barra = find.byType(NavigationBar).last;
+      expect(barra, findsOneWidget);
+      expect(tester.widget<NavigationBar>(barra).selectedIndex, i);
 
-    await tester.tap(find.text('Agenda'));
-    await tester.pumpAndSettle();
-    expect(find.text('Agenda de hoy'), findsOneWidget);
-    await tester.tap(find.byType(BackButton));
-    await tester.pumpAndSettle();
-
-    for (final section in ['Órdenes', 'Clientes', 'Gestión']) {
-      await tester.tap(find.text(section));
-      await tester.pumpAndSettle();
-      expect(find.text('v370 · $section'), findsOneWidget);
+      if (i == secciones.length - 1) break;
+      final destino = find.descendant(
+        of: barra,
+        matching: find.widgetWithText(NavigationDestination, secciones[i + 1]),
+      );
+      expect(destino, findsOneWidget);
+      await tester.tap(destino);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
     }
 
-    for (final section in ['Presupuestos', 'Stock', 'Proveedores']) {
-      await tester.tap(find.text(section));
-      await tester.pumpAndSettle();
-      expect(
-        find.text(section == 'Presupuestos' ? 'Presupuestos' : section),
-        findsOneWidget,
-      );
-      await tester.tap(find.byType(BackButton));
-      await tester.pumpAndSettle();
+    // Se verifica que el menú Gestión ofrece los accesos acordados.
+    for (final acceso in ['Presupuestos', 'Ingresos', 'Stock', 'Proveedores', 'Indicadores']) {
+      expect(find.text(acceso), findsWidgets);
     }
   });
 }

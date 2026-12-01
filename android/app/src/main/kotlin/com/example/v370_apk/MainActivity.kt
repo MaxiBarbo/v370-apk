@@ -21,7 +21,7 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 val request = when (call.method) {
                     "open" -> 7401
-                    "save", "saveReport" -> 7402
+                    "save", "saveReport", "saveLabel" -> 7402
                     else -> {
                         result.notImplemented()
                         return@setMethodCallHandler
@@ -31,7 +31,12 @@ class MainActivity : FlutterActivity() {
                     result.error("busy", "Hay una operación en curso.", null)
                     return@setMethodCallHandler
                 }
-                val bytes = call.arguments as? ByteArray
+                val labelCode = if (call.method == "saveLabel") call.argument<String>("code") else null
+                if (call.method == "saveLabel" && (labelCode == null || !Regex("[A-Z]{1,12}-[0-9]{3}").matches(labelCode))) {
+                    result.error("code", "Código de etiqueta inválido.", null)
+                    return@setMethodCallHandler
+                }
+                val bytes = if (call.method == "saveLabel") call.argument<ByteArray>("bytes") else call.arguments as? ByteArray
                 if (request == 7402 && (bytes == null || bytes.size > MAX_BYTES)) {
                     result.error("size", "Tamaño de copia inválido.", null)
                     return@setMethodCallHandler
@@ -39,12 +44,20 @@ class MainActivity : FlutterActivity() {
                 val intent = Intent(
                     if (request == 7401) Intent.ACTION_OPEN_DOCUMENT else Intent.ACTION_CREATE_DOCUMENT
                 ).addCategory(Intent.CATEGORY_OPENABLE)
-                intent.type = if (request == 7401) "*/*" else if (call.method == "saveReport")
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                else "application/json"
+                intent.type = when {
+                    request == 7401 -> "*/*"
+                    call.method == "saveReport" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    call.method == "saveLabel" -> "application/pdf"
+                    else -> "application/json"
+                }
                 if (request == 7402) {
                     val time = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
-                    intent.putExtra(Intent.EXTRA_TITLE, if (call.method == "saveReport") "v370-informe-$time.xlsx" else "v370-copia-$time.json")
+                    val filename = when (call.method) {
+                        "saveReport" -> "v370-informe-$time.xlsx"
+                        "saveLabel" -> "etiqueta-$labelCode.pdf"
+                        else -> "v370-copia-$time.json"
+                    }
+                    intent.putExtra(Intent.EXTRA_TITLE, filename)
                 }
                 pending = result
                 backupToWrite = bytes

@@ -6,10 +6,10 @@ const _backupTables = <String, Map<String, String>>{
   'work_orders': {'device_id': 'devices'},
   'order_status_history': {'order_id': 'work_orders'},
   'budgets': {'order_id': 'work_orders'},
-  'budget_items': {'budget_id': 'budgets'},
   'suppliers': {},
   'stock_items': {'supplier_id': 'suppliers'},
-  'stock_movements': {'stock_item_id': 'stock_items'},
+  'budget_items': {'budget_id': 'budgets', 'stock_item_id': 'stock_items'},
+  'stock_movements': {'stock_item_id': 'stock_items', 'order_id': 'work_orders'},
   'order_photos': {'order_id': 'work_orders'},
   'order_payments': {'order_id': 'work_orders'},
   'paid_orders': {'order_id': 'work_orders', 'payment_id': 'order_payments'},
@@ -61,6 +61,7 @@ Future<Uint8List> _exportWorkshopBackup() async {
     final trackingUrl = await _backupTrackingUrl(txn);
     return {
       'format': 'v370-backup-1',
+      'independentBudgetParts': true,
       'createdAt': DateTime.now().toUtc().toIso8601String(),
       'lastOrder': sequence['last_number'],
       'trackingUrl': ?trackingUrl,
@@ -78,8 +79,10 @@ class _WorkshopBackup {
     this.lastOrder,
     this.tables,
     this.trackingUrl,
+    this.independentBudgetParts,
   );
   final String? trackingUrl;
+  final bool independentBudgetParts;
   final DateTime createdAt;
   final int lastOrder;
   final Map<String, List<Map<String, Object?>>> tables;
@@ -112,6 +115,7 @@ class _WorkshopBackup {
           ],
       },
       trackingUrl,
+      data['independentBudgetParts'] == true,
     );
   }
 }
@@ -136,6 +140,26 @@ Future<_BackupCounts> _mergeWorkshopBackup(
       final mapped = <String, Map<int, int>>{};
       final touchedOrders = <int>{};
       final touchedStock = <int>{};
+      final localLastOrder = (await txn.query('order_sequence'))
+          .single['last_number'] as int;
+      var importHighWater = math.max(localLastOrder, backup.lastOrder);
+      // Reserve above every incoming reference before resolving collisions.
+      for (final source in backup.tables['work_orders']!) {
+        final number = V370OrderCode.parse(source['code'] as String);
+        if (number == null) {
+          throw const FormatException('Hay un código de orden inválido.');
+        }
+        importHighWater = math.max(importHighWater, number);
+      }
+      for (final source in backup.tables['stock_movements']!) {
+        final code = source['order_code'];
+        if (code is String) {
+          final number = V370OrderCode.parse(code);
+          if (number != null) importHighWater = math.max(importHighWater, number);
+        }
+      }
+      await txn.update('order_sequence', {'last_number': importHighWater},
+        where: 'id = 1');
       final identity = RegExp(r'^[0-9a-f]{32}$');
       for (final entry in _backupTables.entries) {
         final table = entry.key;
@@ -151,9 +175,13 @@ Future<_BackupCounts> _mergeWorkshopBackup(
           await txn.rawQuery('SELECT COUNT(*) FROM $table'),
         )!;
         for (final source in backup.tables[table]!) {
-          final oldOrder =
-              table == 'work_orders' && !source.containsKey('work_performed');
-          if (source.length != fields.length - (oldOrder ? 1 : 0) ||
+          final missing = fields.difference(source.keys.toSet());
+          final allowedMissing = table == 'work_orders'
+              ? <String>{'work_performed', ..._orderTrackingColumns.keys, 'planning_json'}
+              : table == 'order_status_history' ? <String>{'cancellation_log'}
+              : table == 'stock_items' ? _inventoryColumns.keys.toSet()
+              : table == 'stock_movements' ? _orderPartColumns.keys.toSet() : table == 'budget_items' ? <String>{'stock_item_id'} : <String>{};
+          if (!missing.every(allowedMissing.contains) ||
               !source.keys.every(fields.contains)) {
             throw const FormatException(
               'La estructura de la copia es incompatible.',
@@ -175,6 +203,10 @@ Future<_BackupCounts> _mergeWorkshopBackup(
                   'Faltan registros relacionados en la copia.',
                 ));
           }
+          if (table == 'stock_movements' && row['order_id'] != null) {
+            final order = await txn.query('work_orders', columns: ['code'], where: 'id = ?', whereArgs: [row['order_id']]);
+            row['order_code'] = order.single['code'];
+          }
           if (table == 'order_photos') {
             row['image'] = base64Decode(row['image'] as String);
           }
@@ -191,12 +223,17 @@ Future<_BackupCounts> _mergeWorkshopBackup(
               'Hay identificadores de respaldo inválidos.',
             );
           }
-          final candidates = await txn.query(
-            table,
-            where: '$key = ?',
-            whereArgs: [stableId],
-            limit: 1,
-          );
+          if (!backup.independentBudgetParts && table == 'budget_items' &&
+              row['stock_item_id'] != null && row['amount_cents'] == 0) {
+            final stock = await txn.query('stock_items', columns: ['name'],
+              where: 'id = ?', whereArgs: [row['stock_item_id']]);
+            if (stock.isNotEmpty && row['description'] == 'Repuesto: ${stock.single['name']}') {
+              continue;
+            }
+          }
+          final candidates = table == 'budget_items' && row['stock_item_id'] != null
+              ? await txn.query(table, where: 'budget_id = ? AND stock_item_id = ?', whereArgs: [row['budget_id'], row['stock_item_id']], limit: 1)
+              : await txn.query(table, where: '$key = ?', whereArgs: [stableId], limit: 1);
           final current = candidates.isEmpty ? null : candidates.single;
           if (current != null) {
             final id = current[primary] as int;
@@ -206,6 +243,7 @@ Future<_BackupCounts> _mergeWorkshopBackup(
               );
             }
             row[primary] = id;
+            if (table == 'budget_items' && row['stock_item_id'] != null) row['backup_id'] = current['backup_id'];
             if (table == 'work_orders') row['code'] = current['code'];
             if (table == 'stock_items') row['quantity'] = current['quantity'];
             if (row.entries.any(
@@ -225,30 +263,18 @@ Future<_BackupCounts> _mergeWorkshopBackup(
           } else {
             if (primary == 'id') row.remove(primary);
             if (table == 'work_orders') {
-              final code = row['code'] as String;
-              if (!RegExp(r'^V370-[0-9]+$').hasMatch(code)) {
+              final number = V370OrderCode.parse(row['code'] as String);
+              if (number == null) {
                 throw const FormatException('Hay un código de orden inválido.');
               }
-              final collision = await txn.query(
-                table,
-                columns: ['id'],
-                where: 'code = ?',
-                whereArgs: [code],
-                limit: 1,
-              );
-              if (collision.isNotEmpty) {
-                int number;
-                do {
-                  number = await _reserveOrderNumber(txn);
-                  row['code'] = 'V370-${number.toString().padLeft(3, '0')}';
-                } while ((await txn.query(
-                  table,
-                  columns: ['id'],
-                  where: 'code = ?',
-                  whereArgs: [row['code']],
-                  limit: 1,
-                )).isNotEmpty);
-              }
+              final code = V370OrderCode.format(number);
+              final collision = await txn.query(table, columns: ['id'],
+                where: 'code = ?', whereArgs: [code], limit: 1);
+              // A deleted local reference is not available for another order.
+              // A clean restore preserves incoming codes; a merge remaps conflicts.
+              row['code'] = number <= localLastOrder || collision.isNotEmpty
+                  ? V370OrderCode.format(await _reserveOrderNumber(txn))
+                  : code;
             }
             if (table == 'stock_items') row['quantity'] = 0;
             final inserted = await txn.insert(table, row);
@@ -276,6 +302,13 @@ Future<_BackupCounts> _mergeWorkshopBackup(
           throw const FormatException('Hay cobros mal vinculados.');
         }
       }
+      final invalidParts = await txn.rawQuery('''
+        SELECT 1 FROM stock_movements WHERE order_id IS NOT NULL
+        GROUP BY order_id, stock_item_id, unit_cost_cents HAVING SUM(delta) > 0
+      ''');
+      if (invalidParts.isNotEmpty) {
+        throw const FormatException('La copia contiene devoluciones superiores a los repuestos registrados.');
+      }
       for (final id in touchedStock) {
         final balance = Sqflite.firstIntValue(
           await txn.rawQuery(
@@ -293,14 +326,10 @@ Future<_BackupCounts> _mergeWorkshopBackup(
           whereArgs: [id],
         );
       }
-      await txn.rawUpdate(
-        '''
-        UPDATE order_sequence SET last_number = MAX(last_number, ?,
-          (SELECT COALESCE(MAX(CAST(SUBSTR(code, 6) AS INTEGER)), 0) FROM work_orders))
-        WHERE id = 1
-      ''',
-        [backup.lastOrder],
-      );
+      await txn.execute('''
+        UPDATE order_sequence SET last_number = MAX(last_number,
+          (SELECT COALESCE(MAX(id), 0) FROM work_orders)) WHERE id = 1
+      ''');
       final trackingUrl = backup.trackingUrl;
       final previous = await _backupTrackingUrl(txn);
       if (trackingUrl == null && previous != null) {
@@ -356,9 +385,9 @@ class WorkshopBackupPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    backgroundColor: const Color(0xff11151d),
+    backgroundColor: v370UiColor(context, const Color(0xff11151d)),
     appBar: OrdenSocHeader(
-      title: const Text('Copias de seguridad'),
+      title: const V370Text('Copias de seguridad'),
       headerActions: const [],
       showSectionMenu: false,
     ),
@@ -368,9 +397,9 @@ class WorkshopBackupPage extends StatelessWidget {
         for (final create in [true, false])
           Card(
             child: ListTile(
-              leading: Icon(create ? Icons.note_add_outlined : Icons.restore),
-              title: Text(create ? 'Crear copia' : 'Importar copia'),
-              trailing: const Icon(Icons.chevron_right),
+              leading: V370Icon(create ? Icons.note_add_outlined : Icons.restore),
+              title: V370Text(create ? 'Crear copia' : 'Importar copia'),
+              trailing: const V370Icon(Icons.chevron_right),
               onTap: () => Navigator.of(context).push<void>(
                 MaterialPageRoute<void>(
                   builder: (_) => _WorkshopBackupAction(create: create),
@@ -380,9 +409,9 @@ class WorkshopBackupPage extends StatelessWidget {
           ),
         Card(
           child: ListTile(
-            leading: const Icon(Icons.table_chart_outlined),
-            title: const Text('Exportar a Google Sheets'),
-            trailing: const Icon(Icons.chevron_right),
+            leading: const V370Icon(Icons.table_chart_outlined),
+            title: const V370Text('Exportar a Google Sheets'),
+            trailing: const V370Icon(Icons.chevron_right),
             onTap: () => Navigator.of(context).push<void>(
               MaterialPageRoute<void>(
                 builder: (_) => const _WorkshopExportPage(),
@@ -460,13 +489,14 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
 
   @override
   Widget build(BuildContext context) {
+    v370WatchLanguage(context);
     final selected = _selected;
     final preview = _preview;
     final format = MaterialLocalizations.of(context);
     return Scaffold(
-      backgroundColor: const Color(0xff11151d),
+      backgroundColor: v370UiColor(context, const Color(0xff11151d)),
       appBar: OrdenSocHeader(
-        title: Text(
+        title: V370Text(
           widget.create
               ? 'Crear copia'
               : preview == null
@@ -480,11 +510,11 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
         padding: const EdgeInsets.all(16),
         children: [
           if (widget.create) ...[
-            const Text('Datos del taller y archivos adjuntos'),
+            const V370Text('Datos del taller y archivos adjuntos'),
             const SizedBox(height: 16),
             FilledButton(
               onPressed: _busy ? null : _save,
-              child: const Text('Elegir dónde guardar'),
+              child: const V370Text('Elegir dónde guardar'),
             ),
           ] else if (preview != null) ...[
             for (final item in [
@@ -494,13 +524,13 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
             ])
               Card(
                 child: ListTile(
-                  leading: Icon(item.$3),
+                  leading: V370Icon(item.$3),
                   title: Text('${item.$1} · ${item.$2}'),
                 ),
               ),
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 12),
-              child: Text('Los registros con el mismo ID se actualizan.'),
+              child: V370Text('Los registros con el mismo ID se actualizan.'),
             ),
             Wrap(
               spacing: 12,
@@ -509,29 +539,29 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
                   onPressed: _busy
                       ? null
                       : () => setState(() => _preview = null),
-                  child: const Text('Cancelar'),
+                  child: const V370Text('Cancelar'),
                 ),
                 FilledButton(
                   onPressed: _busy ? null : _confirm,
-                  child: const Text('Importar copia'),
+                  child: const V370Text('Importar copia'),
                 ),
               ],
             ),
           ] else ...[
             OutlinedButton.icon(
               onPressed: _busy ? null : _choose,
-              icon: const Icon(Icons.folder_open),
-              label: const Text('Elegir archivo'),
+              icon: const V370Icon(Icons.folder_open),
+              label: const V370Text('Elegir archivo'),
             ),
             if (selected != null) ...[
               Card(
                 child: ListTile(
-                  leading: const Icon(Icons.description_outlined),
+                  leading: const V370Icon(Icons.description_outlined),
                   title: Text(
                     '${format.formatShortDate(selected.createdAt)} · '
                     '${format.formatTimeOfDay(TimeOfDay.fromDateTime(selected.createdAt))}',
                   ),
-                  subtitle: Text(
+                  subtitle: V370Text(
                     '${selected.tables['customers']!.length} clientes · '
                     '${selected.tables['work_orders']!.length} órdenes',
                   ),
@@ -539,7 +569,7 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
               ),
               FilledButton(
                 onPressed: _busy ? null : _review,
-                child: const Text('Revisar importación'),
+                child: const V370Text('Revisar importación'),
               ),
             ],
           ],
@@ -547,7 +577,7 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
           if (_message != null)
             Padding(
               padding: const EdgeInsets.only(top: 12),
-              child: Text(_message!),
+              child: V370Text(_message!),
             ),
         ],
       ),
@@ -561,9 +591,9 @@ class WorkshopTrackingLink extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Card(
     child: ListTile(
-      leading: const Icon(Icons.open_in_new),
-      title: const Text('Planilla de seguimiento'),
-      trailing: const Icon(Icons.chevron_right),
+      leading: const V370Icon(Icons.open_in_new),
+      title: const V370Text('Planilla de seguimiento'),
+      trailing: const V370Icon(Icons.chevron_right),
       onTap: () => Navigator.of(context).push<void>(
         MaterialPageRoute<void>(builder: (_) => const _TrackingPage()),
       ),
@@ -612,7 +642,7 @@ class _TrackingPageState extends State<_TrackingPage> {
   void _message(String message) {
     if (mounted) {
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
+          .showSnackBar(SnackBar(content: V370Text(message)));
     }
   }
 
@@ -641,14 +671,14 @@ class _TrackingPageState extends State<_TrackingPage> {
         context: context,
         builder: (dialogContext) => AlertDialog(
           scrollable: true,
-          title: const Text('Editar enlace'),
+          title: const V370Text('Editar enlace'),
           content: Form(
             key: form,
             child: TextFormField(
               initialValue: current,
               keyboardType: TextInputType.url,
-              decoration: const InputDecoration(
-                labelText: 'Enlace de Google Sheets',
+              decoration:  InputDecoration(
+                labelText: v370UiNullable('Enlace de Google Sheets'),
                 border: OutlineInputBorder(),
               ),
               onChanged: (value) => input = value,
@@ -660,7 +690,7 @@ class _TrackingPageState extends State<_TrackingPage> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Cancelar'),
+              child: const V370Text('Cancelar'),
             ),
             FilledButton(
               onPressed: () {
@@ -668,7 +698,7 @@ class _TrackingPageState extends State<_TrackingPage> {
                   Navigator.of(dialogContext).pop(input.trim());
                 }
               },
-              child: const Text('Guardar'),
+              child: const V370Text('Guardar'),
             ),
           ],
         ),
@@ -693,9 +723,9 @@ class _TrackingPageState extends State<_TrackingPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    backgroundColor: const Color(0xff11151d),
+    backgroundColor: v370UiColor(context, const Color(0xff11151d)),
     appBar: OrdenSocHeader(
-      title: const Text('Planilla de seguimiento'),
+      title: const V370Text('Planilla de seguimiento'),
       headerActions: const [],
       showSectionMenu: false,
     ),
@@ -706,7 +736,7 @@ class _TrackingPageState extends State<_TrackingPage> {
           return Center(
             child: OutlinedButton(
               onPressed: () => setState(() => _url = _readUrl()),
-              child: const Text('No se pudo leer el enlace. Reintentar'),
+              child: const V370Text('No se pudo leer el enlace. Reintentar'),
             ),
           );
         }
@@ -717,16 +747,16 @@ class _TrackingPageState extends State<_TrackingPage> {
         return ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            const Text('Seguimiento manual'),
+            const V370Text('Seguimiento manual'),
             const SizedBox(height: 16),
             FilledButton(
               onPressed: _editing ? null : () => _open(url),
-              child: const Text('Abrir planilla'),
+              child: const V370Text('Abrir planilla'),
             ),
             const SizedBox(height: 8),
             OutlinedButton(
               onPressed: _editing ? null : () => _edit(url),
-              child: const Text('Editar enlace'),
+              child: const V370Text('Editar enlace'),
             ),
           ],
         );
