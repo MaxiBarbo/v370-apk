@@ -59,6 +59,158 @@ void main() {
     return convert(1);
   }
 
+  test('full backup restores inbox, read state, local contact, deletion and customer link offline', () async {
+    final store = WebInquiryStore(db);
+    await store.cachePage([inquiry(1), inquiry(2), inquiry(3), inquiry(4)]);
+    final device = await convert(1);
+    await store.markRead(1);
+    await store.editContact(
+      2,
+      'Contacto corregido',
+      '3415551234',
+      'otro@example.com',
+    );
+    await store.deleteLocal(3);
+    final bytes = await exportWorkshopBackupForTesting(db);
+    final target = await openWorkshopForTesting(
+      databasePath: '${dir.path}/inbox.db',
+    );
+    try {
+      await target.insert('customers', {
+        'id': 1,
+        'name': 'Cliente preexistente',
+      });
+      await importWorkshopBackupForTesting(target, bytes);
+      final restored = WebInquiryStore(target);
+      expect(await restored.cursor(), 4);
+      expect(await restored.unreadCount(), 2);
+      final list = await restored.list();
+      expect(list.map((r) => r['server_id']), [4, 2, 1]);
+      expect(list[1]['nombre'], 'Contacto corregido');
+      expect(list[1]['telefono'], '3415551234');
+      expect(list[1]['correo'], 'otro@example.com');
+      expect(list[2]['leida_en'], isNotNull);
+      final restoredDevice = (await target.query('devices')).single;
+      expect(restoredDevice['customer_id'], isNot(device['customer_id']));
+      expect(list[2]['cliente_id'], restoredDevice['customer_id']);
+      expect(
+        await restored.cachePage([
+          inquiry(1),
+          inquiry(2),
+          inquiry(3),
+          inquiry(4),
+        ]),
+        0,
+      );
+      await importWorkshopBackupForTesting(target, bytes);
+      expect((await restored.list()).map((r) => r['server_id']), [4, 2, 1]);
+      expect(await target.query('devices'), hasLength(1));
+      expect(await target.rawQuery('PRAGMA foreign_key_check'), isEmpty);
+    } finally {
+      await target.close();
+    }
+  });
+
+  test('merge keeps local edits and read state and never resurrects deleted inquiries', () async {
+    final store = WebInquiryStore(db);
+    await store.cachePage([inquiry(1), inquiry(2), inquiry(3)]);
+    await store.editContact(1, 'Anterior', '1111', null);
+    await store.markRead(1);
+    await store.deleteLocal(2);
+    final bytes = await exportWorkshopBackupForTesting(db);
+    await store.editContact(1, 'Actual', '2222', null);
+    await store.markUnread(1);
+    await store.deleteLocal(3);
+    await store.cachePage([inquiry(4)]);
+    await importWorkshopBackupForTesting(db, bytes);
+    final list = await store.list();
+    expect(list.map((r) => r['server_id']), [4, 1]);
+    expect(list.last['nombre'], 'Actual');
+    expect(list.last['leida_en'], isNull);
+    expect(await store.cursor(), 4);
+  });
+
+  test('restoring deletion also hides an already synced inquiry', () async {
+    final store = WebInquiryStore(db);
+    await store.cachePage([inquiry(1)]);
+    await store.deleteLocal(1);
+    final bytes = await exportWorkshopBackupForTesting(db);
+    final target = await openWorkshopForTesting(
+      databasePath: '${dir.path}/synced.db',
+    );
+    try {
+      final restored = WebInquiryStore(target);
+      await restored.cachePage([inquiry(1)]);
+      await restored.editContact(1, 'Local', '12345', null);
+      await importWorkshopBackupForTesting(target, bytes);
+      expect(await restored.list(), isEmpty);
+      expect(
+        (await target.query('web_inquiry_local')).single['contact_json'],
+        isNull,
+      );
+      expect(await restored.cursor(), 1);
+    } finally {
+      await target.close();
+    }
+  });
+
+  test(
+    'invalid inbox action or conflicting original rolls back entire backup',
+    () async {
+      await first();
+      final source = await exportWorkshopBackupForTesting(db);
+      final payload = jsonDecode(utf8.decode(source)) as Map;
+      final inbox = payload['webInboxV1'] as Map;
+      inbox['local'] = [
+        {'server_id': 999, 'deleted': 1, 'contact_json': null},
+      ];
+      final target = await openWorkshopForTesting(
+        databasePath: '${dir.path}/invalid.db',
+      );
+      try {
+        await expectLater(
+          importWorkshopBackupForTesting(
+            target,
+            Uint8List.fromList(utf8.encode(jsonEncode(payload))),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        expect(await target.query('customers'), isEmpty);
+        expect(await target.query('web_inquiries'), isEmpty);
+        await WebInquiryStore(target).cachePage([
+          {...inquiry(1), 'referencia': 'otro-origen'},
+        ]);
+        await expectLater(
+          importWorkshopBackupForTesting(target, source),
+          throwsA(isA<FormatException>()),
+        );
+        expect(await target.query('customers'), isEmpty);
+        expect(
+          (await target.query('web_inquiries')).single['referencia'],
+          'otro-origen',
+        );
+      } finally {
+        await target.close();
+      }
+    },
+  );
+
+  test('old backup without inbox extension remains readable and leaves local inbox intact', () async {
+    final store = WebInquiryStore(db);
+    await store.cachePage([inquiry(1)]);
+    final old = jsonDecode(
+      utf8.decode(await exportWorkshopBackupForTesting(db)),
+    ) as Map;
+    old.remove('webInboxV1');
+    await store.deleteLocal(1);
+    await importWorkshopBackupForTesting(
+      db,
+      Uint8List.fromList(utf8.encode(jsonEncode(old))),
+    );
+    expect(await store.list(), isEmpty);
+    expect(await store.cursor(), 1);
+  });
+
   test('new conversion preserves all available contact and equipment data without receiving an order', () async {
     final device = await first();
     final customer = (await db.query('customers')).single;

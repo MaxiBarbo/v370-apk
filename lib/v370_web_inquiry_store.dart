@@ -144,6 +144,201 @@ class WebInquiryStore {
     );
   }
 
+  /// Full inbox snapshot; exported in the same transaction as workshop data.
+  static Future<Map<String, Object?>> backupSnapshot(
+    DatabaseExecutor txn,
+  ) async => {
+    'version': 1,
+    'inquiries': await txn.query(table, orderBy: 'server_id'),
+    'local': await txn.query('web_inquiry_local', orderBy: 'server_id'),
+  };
+
+  /// Merge a complete inbox snapshot. Original server IDs never get remapped;
+  /// customer IDs do. Existing local read/contact state wins, except deletion
+  /// markers are monotonic. Any conflict rolls back the entire workshop import.
+  static Future<({int added, int updated, int kept})> restoreBackup(
+    DatabaseExecutor txn,
+    Object? payload,
+    Map<int, int> customers,
+  ) async {
+    const invalid = FormatException(
+      'Copia de consultas web inválida o incompatible.',
+    );
+    if (payload is! Map ||
+        payload.length != 3 ||
+        payload['version'] != 1 ||
+        payload['inquiries'] is! List ||
+        payload['local'] is! List) {
+      throw invalid;
+    }
+    final inquiries = payload['inquiries'] as List;
+    final local = payload['local'] as List;
+    final rows = <int, Map<String, Object?>>{};
+    final refs = <String>{};
+    bool validDate(Object? value) =>
+        value is String && (DateTime.tryParse(value)?.isUtc ?? false);
+    for (final raw in inquiries) {
+      if (raw is! Map) {
+        throw invalid;
+      }
+      final row = Map<String, Object?>.from(raw);
+      final unknown = row['modelo_desconocido'];
+      final symptoms = row['sintomas'];
+      if ((unknown != 0 && unknown != 1) || symptoms is! String) {
+        throw invalid;
+      }
+      final original = _encode({
+        ...row,
+        'id': row['server_id'],
+        'modelo_desconocido': unknown == 1,
+        'sintomas': jsonDecode(symptoms),
+      });
+      if (row.length != original.length + 2 ||
+          !row.keys.every(
+            (key) =>
+                original.containsKey(key) ||
+                key == 'leida_en' ||
+                key == 'cliente_id',
+          ) ||
+          !row.containsKey('leida_en') ||
+          !row.containsKey('cliente_id') ||
+          (row['leida_en'] != null && !validDate(row['leida_en']))) {
+        throw invalid;
+      }
+      final id = original['server_id'] as int;
+      final ref = original['referencia'] as String;
+      final sourceCustomer = row['cliente_id'];
+      if (sourceCustomer != null &&
+          (sourceCustomer is! int || !customers.containsKey(sourceCustomer))) {
+        throw invalid;
+      }
+      if (rows.containsKey(id) || !refs.add(ref)) {
+        throw invalid;
+      }
+      rows[id] = {
+        ...original,
+        'leida_en': row['leida_en'],
+        'cliente_id': sourceCustomer == null ? null : customers[sourceCustomer],
+      };
+    }
+    final actions = <int, Map<String, Object?>>{};
+    for (final raw in local) {
+      if (raw is! Map || raw.length != 3 || !raw.containsKey('contact_json')) {
+        throw invalid;
+      }
+      final id = raw['server_id'];
+      final deleted = raw['deleted'];
+      final contact = raw['contact_json'];
+      if (id is! int ||
+          !rows.containsKey(id) ||
+          actions.containsKey(id) ||
+          (deleted != 0 && deleted != 1)) {
+        throw invalid;
+      }
+      if (contact != null) {
+        if (deleted == 1 || contact is! String) {
+          throw invalid;
+        }
+        final data = jsonDecode(contact);
+        if (data is! Map ||
+            data.length != 3 ||
+            !data.containsKey('correo') ||
+            data['nombre'] is! String ||
+            (data['nombre'] as String).trim().isEmpty ||
+            data['telefono'] is! String ||
+            (data['telefono'] as String).trim().isEmpty ||
+            (data['correo'] != null && data['correo'] is! String)) {
+          throw invalid;
+        }
+      }
+      actions[id] = {
+        'server_id': id,
+        'deleted': deleted,
+        'contact_json': contact,
+      };
+    }
+    var added = 0;
+    var updated = 0;
+    var kept = 0;
+    for (final entry in rows.entries) {
+      final id = entry.key;
+      final row = entry.value;
+      final existing = await txn.query(
+        table,
+        where: 'server_id = ? OR referencia = ?',
+        whereArgs: [id, row['referencia']],
+      );
+      var changed = false;
+      if (existing.isEmpty) {
+        await txn.insert(table, row);
+      } else {
+        if (existing.length != 1) {
+          throw invalid;
+        }
+        final current = existing.single;
+        for (final key in row.keys) {
+          if (key == 'leida_en' || key == 'cliente_id') continue;
+          if (current[key] != row[key]) {
+            throw invalid;
+          }
+        }
+        final oldCustomer = current['cliente_id'];
+        final newCustomer = row['cliente_id'];
+        if (oldCustomer != null &&
+            newCustomer != null &&
+            oldCustomer != newCustomer) {
+          throw invalid;
+        }
+        if (oldCustomer == null && newCustomer != null) {
+          await txn.update(
+            table,
+            {'cliente_id': newCustomer},
+            where: 'server_id = ?',
+            whereArgs: [id],
+          );
+          changed = true;
+        }
+      }
+      final incoming = actions[id];
+      if (incoming != null) {
+        final prior = await txn.query(
+          'web_inquiry_local',
+          where: 'server_id = ?',
+          whereArgs: [id],
+        );
+        if (prior.isEmpty) {
+          await txn.insert('web_inquiry_local', incoming);
+          changed = true;
+        } else {
+          final old = prior.single;
+          final deleted = old['deleted'] == 1 || incoming['deleted'] == 1
+              ? 1
+              : 0;
+          final contact = deleted == 1
+              ? null
+              : old['contact_json'] ?? incoming['contact_json'];
+          if (deleted != old['deleted'] || contact != old['contact_json']) {
+            await txn.update(
+              'web_inquiry_local',
+              {'deleted': deleted, 'contact_json': contact},
+              where: 'server_id = ?',
+              whereArgs: [id],
+            );
+            changed = true;
+          }
+        }
+      }
+      if (existing.isEmpty) {
+        added++;
+      } else if (changed) {
+        updated++;
+      } else {
+        kept++;
+      }
+    }
+    return (added: added, updated: updated, kept: kept);
+  }
+
   /// Accepts a complete page in ascending server ID order. Invalid pages roll
   /// back in full. A retry cannot duplicate a record or reset its read state.
   Future<int> cachePage(List<Map<String, Object?>> items) async {

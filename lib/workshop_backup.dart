@@ -70,6 +70,7 @@ Future<Uint8List> _exportWorkshopBackup({Database? database}) async {
       'trackingUrl': ?trackingUrl,
       'tables': tables,
       V370TrackingBackup.key: await V370TrackingBackup.snapshot(txn),
+      'webInboxV1': await WebInquiryStore.backupSnapshot(txn),
     };
   });
   final bytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
@@ -85,8 +86,10 @@ class _WorkshopBackup {
     this.trackingUrl,
     this.independentBudgetParts,
     this.publicTracking,
+    this.webInbox,
   );
   final Object? publicTracking;
+  final Object? webInbox;
   final String? trackingUrl;
   final bool independentBudgetParts;
   final DateTime createdAt;
@@ -125,6 +128,10 @@ class _WorkshopBackup {
       data.containsKey(V370TrackingBackup.key)
           ? (data[V370TrackingBackup.key] ??
                 (throw const FormatException('Seguimiento incompleto.')))
+          : null,
+      data.containsKey('webInboxV1')
+          ? (data['webInboxV1'] ??
+                (throw const FormatException('Copia de consultas incompleta.')))
           : null,
     );
   }
@@ -375,6 +382,16 @@ Future<_BackupCounts> _mergeWorkshopBackup(
         kept += existingCount - matched.length;
       }
 
+      if (backup.webInbox != null) {
+        final inbox = await WebInquiryStore.restoreBackup(
+          txn,
+          backup.webInbox,
+          mapped['customers']!,
+        );
+        added += inbox.added;
+        updated += inbox.updated;
+        kept += inbox.kept;
+      }
       await WebIntake.validateReferences(txn);
       await V370TrackingBackup.restore(
         txn,
@@ -623,7 +640,7 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
           if (widget.create) ...[
             const V370Text('Datos del taller y archivos adjuntos'),
             const Text(
-              'Incluye códigos privados de seguimiento. Guardá la copia en un lugar seguro.',
+              'Incluye consultas web y códigos privados de seguimiento. Guardá la copia en un lugar seguro.',
             ),
             const SizedBox(height: 16),
             FilledButton(
