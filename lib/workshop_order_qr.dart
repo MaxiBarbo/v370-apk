@@ -91,7 +91,9 @@ class _OrderQrScannerState extends State<_OrderQrScanner>
     final code = codes.single;
     final now = DateTime.now();
     if (!fromImage && _lastCode == code && _lastLookup != null &&
-        now.difference(_lastLookup!) < const Duration(seconds: 2)) return;
+        now.difference(_lastLookup!) < const Duration(seconds: 2)) {
+      return;
+    }
     _lastCode = code;
     _lastLookup = now;
     try {

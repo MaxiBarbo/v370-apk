@@ -1,4 +1,8 @@
+import 'v370_user_guide.dart';
 import 'v370_notification_preferences.dart';
+import 'v370_web_connection_page.dart';
+import 'v370_web_sync.dart';
+import 'v370_public_tracking_sync.dart';
 import 'v370_notifications.dart';
 
 import 'package:flutter/material.dart';
@@ -95,12 +99,13 @@ class _V370AppState extends State<V370App> {
     try {
       await _storage.write(key: _languageKey, value: value);
       v370SyncWorkshopReminders();
-      if (mounted)
+      if (mounted) {
         setState(
           () => _locale = value == 'en'
               ? const Locale('en')
               : const Locale('es', 'AR'),
         );
+      }
       return true;
     } catch (error) {
       debugPrint('v370: language save failed: $error');
@@ -117,6 +122,15 @@ class _V370AppState extends State<V370App> {
     _restoreLanguage();
     _initializeNotificationNavigation();
     v370SyncWorkshopReminders();
+    V370WebSync.instance.start();
+    V370PublicTrackingSync.instance.start();
+  }
+
+  @override
+  void dispose() {
+    V370PublicTrackingSync.instance.stop();
+    V370WebSync.instance.stop();
+    super.dispose();
   }
 
   Future<void> _restoreTheme() async {
@@ -349,13 +363,15 @@ class _WorkshopShellState extends State<WorkshopShell> {
 
                         title: V370Text(label),
                         trailing: const V370Icon(Icons.chevron_right),
-                        onTap: () => ScaffoldMessenger.of(context)
-                          ..hideCurrentSnackBar()
-                          ..showSnackBar(
-                            const SnackBar(
-                              content: V370Text('Previsto en el próximo MVP'),
-                            ),
-                          ),
+                        onTap: label == 'Consultas recibidas'
+                            ? () => openV370WebInbox(context)
+                            : () => ScaffoldMessenger.of(context)
+                                ..hideCurrentSnackBar()
+                                ..showSnackBar(
+                                  const SnackBar(
+                                    content: V370Text('Previsto en el próximo MVP'),
+                                  ),
+                                ),
                       ),
                     ),
 
@@ -493,6 +509,14 @@ class _V370ManagementMenu extends StatelessWidget {
             ),
           ),
         ),
+        _tile(context, Card(child: ListTile(
+          leading: const V370Icon(Icons.menu_book_outlined),
+          title: Text(Localizations.localeOf(context).languageCode == 'en' ? 'User guide' : 'Guía de uso'),
+          trailing: const V370Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => const V370UserGuidePage(),
+          )),
+        ))),
       ],
     );
   }
@@ -727,6 +751,17 @@ class _V370Ajustes extends StatelessWidget {
                 MaterialPageRoute<void>(
                   builder: (_) => const _V370NotificationSettings(),
                 ),
+              ),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const V370Icon(Icons.language),
+              title: Text(Localizations.localeOf(context).languageCode == 'en'
+                  ? 'Web connection' : 'Conexión web'),
+              trailing: const V370Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push<void>(
+                MaterialPageRoute<void>(builder: (_) => const V370WebConnectionPage()),
               ),
             ),
           ),

@@ -3,7 +3,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:v370_apk/main.dart';
 
 void main() {
-  testWidgets('AUD-003: navegación principal por barra inferior', (tester) async {
+  testWidgets('AUD-003: navegación principal por barra inferior', (
+    tester,
+  ) async {
     await tester.pumpWidget(const V370App());
     // Avances acotados: la interfaz puede contener animaciones permanentes.
     await tester.pump(const Duration(milliseconds: 300));
@@ -26,8 +28,24 @@ void main() {
     }
 
     // Se verifica que el menú Gestión ofrece los accesos acordados.
-    for (final acceso in ['Presupuestos', 'Ingresos', 'Stock', 'Proveedores', 'Indicadores']) {
-      expect(find.text(acceso), findsWidgets);
+    for (final acceso in [
+      'Presupuestos',
+      'Ingresos',
+      'Inventario',
+      'Proveedores',
+      'Indicadores',
+      'Guía de uso',
+    ]) {
+      final entry = find.text(acceso);
+      if (entry.evaluate().isEmpty || entry.hitTestable().evaluate().isEmpty) {
+        await tester.scrollUntilVisible(
+          entry,
+          150,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+      }
+      expect(entry.hitTestable(), findsWidgets);
     }
   });
 }

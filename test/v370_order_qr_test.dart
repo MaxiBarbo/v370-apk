@@ -9,11 +9,25 @@ void main() {
     }
   });
   test('ignores unrelated and noncanonical QR payloads', () {
-    expect(V370OrderQr.codes([null, '', 'A-001', 'https://example.org',
-      'V370:O:a-001', 'V370:O:A-000', 'V370:O:V370-001', 'V370:O:A-001\n']), isEmpty);
+    expect(
+      V370OrderQr.codes([
+        null,
+        '',
+        'A-001',
+        'https://example.org',
+        'V370:O:a-001',
+        'V370:O:A-000',
+        'V370:O:V370-001',
+        'V370:O:A-001\n',
+      ]),
+      isEmpty,
+    );
   });
   test('deduplicates repeated reads and flags ambiguous captures', () {
     expect(V370OrderQr.codes(['V370:O:A-001', 'V370:O:A-001']), {'A-001'});
-    expect(V370OrderQr.codes(['V370:O:A-001', 'V370:O:B-001']), {'A-001', 'B-001'});
+    expect(V370OrderQr.codes(['V370:O:A-001', 'V370:O:B-001']), {
+      'A-001',
+      'B-001',
+    });
   });
 }

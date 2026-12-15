@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 // Display-only localization; database keys and user data remain unchanged.
 const _english = <String, String>{
+  "Seguimiento web": "Web tracking",
   "Leer QR desde imagen": "Scan QR from image",
   "La orden se abrirá automáticamente.": "The order will open automatically.",
   "Colocá el código QR dentro del recuadro.": "Place the QR code inside the frame.",

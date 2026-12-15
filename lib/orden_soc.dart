@@ -5,6 +5,9 @@ import 'package:flutter/material.dart';
 import 'v370_icon_colors.dart';
 import 'v370_localization.dart';
 import 'velo_azul.dart';
+import 'v370_web_sync.dart';
+import 'v370_web_bell_badge.dart';
+import 'v370_web_inbox.dart';
 
 /// Piloto C3: encabezado en dos filas, chip centrado y reflejos blanco/púrpura.
 class OrdenSocBackdrop extends StatefulWidget {
@@ -521,16 +524,29 @@ class V370Campana extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     v370WatchLanguage(context);
-    return IconButton(
-      tooltip: v370Tr(context, 'Consultas recibidas'),
-      icon: const V370Icon(Icons.notifications_none, size: 21),
-      onPressed:
-          onPressed ??
-          () => Navigator.of(context).push<void>(
-            MaterialPageRoute<void>(builder: (_) => const _ConsultasWebPage()),
+    return ListenableBuilder(
+      listenable: V370WebSync.instance,
+      builder: (context, _) {
+        final unread = V370WebSync.instance.snapshot.unread;
+        final english = Localizations.localeOf(context).languageCode == 'en';
+        final title = v370Tr(context, 'Consultas recibidas');
+        return IconButton(
+          tooltip: unread == 0 ? title : '$title · $unread ${english ? "unread" : "sin leer"}',
+          icon: V370WebBellBadge(
+            unread: unread,
+            child: const V370Icon(Icons.notifications_none, size: 21),
           ),
+          onPressed: onPressed ?? () => openV370WebInbox(context),
+        );
+      },
     );
   }
+}
+
+Future<void> openV370WebInbox(BuildContext context) async {
+  await Navigator.of(context).push<void>(
+    MaterialPageRoute<void>(builder: (_) => const _ConsultasWebPage()),
+  );
 }
 
 class _ConsultasWebPage extends StatelessWidget {
@@ -549,14 +565,8 @@ class _ConsultasWebPage extends StatelessWidget {
           const SnackBar(content: V370Text('Ya estás en Consultas recibidas.')),
         ),
       ),
-      body: const Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: V370Text(
-            'La conexión con las consultas de la web está pendiente.',
-            textAlign: TextAlign.center,
-          ),
-        ),
+      body: V370WebInbox(
+        english: Localizations.localeOf(context).languageCode == 'en',
       ),
     );
   }

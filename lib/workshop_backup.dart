@@ -9,7 +9,10 @@ const _backupTables = <String, Map<String, String>>{
   'suppliers': {},
   'stock_items': {'supplier_id': 'suppliers'},
   'budget_items': {'budget_id': 'budgets', 'stock_item_id': 'stock_items'},
-  'stock_movements': {'stock_item_id': 'stock_items', 'order_id': 'work_orders'},
+  'stock_movements': {
+    'stock_item_id': 'stock_items',
+    'order_id': 'work_orders',
+  },
   'order_photos': {'order_id': 'work_orders'},
   'order_payments': {'order_id': 'work_orders'},
   'paid_orders': {'order_id': 'work_orders', 'payment_id': 'order_payments'},
@@ -44,8 +47,8 @@ Future<void> _addBackupIds(Database db) async {
   }
 }
 
-Future<Uint8List> _exportWorkshopBackup() async {
-  final db = await _openWorkshop();
+Future<Uint8List> _exportWorkshopBackup({Database? database}) async {
+  final db = database ?? await _openWorkshop();
   final payload = await db.transaction((txn) async {
     final tables = <String, Object>{};
     for (final table in _backupTables.keys) {
@@ -66,6 +69,7 @@ Future<Uint8List> _exportWorkshopBackup() async {
       'lastOrder': sequence['last_number'],
       'trackingUrl': ?trackingUrl,
       'tables': tables,
+      V370TrackingBackup.key: await V370TrackingBackup.snapshot(txn),
     };
   });
   final bytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
@@ -80,7 +84,9 @@ class _WorkshopBackup {
     this.tables,
     this.trackingUrl,
     this.independentBudgetParts,
+    this.publicTracking,
   );
+  final Object? publicTracking;
   final String? trackingUrl;
   final bool independentBudgetParts;
   final DateTime createdAt;
@@ -116,6 +122,10 @@ class _WorkshopBackup {
       },
       trackingUrl,
       data['independentBudgetParts'] == true,
+      data.containsKey(V370TrackingBackup.key)
+          ? (data[V370TrackingBackup.key] ??
+                (throw const FormatException('Seguimiento incompleto.')))
+          : null,
     );
   }
 }
@@ -130,8 +140,9 @@ class _BackupPreview implements Exception {
 Future<_BackupCounts> _mergeWorkshopBackup(
   _WorkshopBackup backup, {
   _BackupCounts? confirmed,
+  Database? database,
 }) async {
-  final db = await _openWorkshop();
+  final db = database ?? await _openWorkshop();
   try {
     return await db.transaction((txn) async {
       var added = 0;
@@ -140,8 +151,8 @@ Future<_BackupCounts> _mergeWorkshopBackup(
       final mapped = <String, Map<int, int>>{};
       final touchedOrders = <int>{};
       final touchedStock = <int>{};
-      final localLastOrder = (await txn.query('order_sequence'))
-          .single['last_number'] as int;
+      final localLastOrder =
+          (await txn.query('order_sequence')).single['last_number'] as int;
       var importHighWater = math.max(localLastOrder, backup.lastOrder);
       // Reserve above every incoming reference before resolving collisions.
       for (final source in backup.tables['work_orders']!) {
@@ -155,11 +166,14 @@ Future<_BackupCounts> _mergeWorkshopBackup(
         final code = source['order_code'];
         if (code is String) {
           final number = V370OrderCode.parse(code);
-          if (number != null) importHighWater = math.max(importHighWater, number);
+          if (number != null) {
+            importHighWater = math.max(importHighWater, number);
+          }
         }
       }
-      await txn.update('order_sequence', {'last_number': importHighWater},
-        where: 'id = 1');
+      await txn.update('order_sequence', {
+        'last_number': importHighWater,
+      }, where: 'id = 1');
       final identity = RegExp(r'^[0-9a-f]{32}$');
       for (final entry in _backupTables.entries) {
         final table = entry.key;
@@ -177,10 +191,23 @@ Future<_BackupCounts> _mergeWorkshopBackup(
         for (final source in backup.tables[table]!) {
           final missing = fields.difference(source.keys.toSet());
           final allowedMissing = table == 'work_orders'
-              ? <String>{'work_performed', ..._orderTrackingColumns.keys, 'planning_json'}
-              : table == 'order_status_history' ? <String>{'cancellation_log'}
-              : table == 'stock_items' ? _inventoryColumns.keys.toSet()
-              : table == 'stock_movements' ? _orderPartColumns.keys.toSet() : table == 'budget_items' ? <String>{'stock_item_id'} : <String>{};
+              ? <String>{
+                  'work_performed',
+                  ..._orderTrackingColumns.keys,
+                  'planning_json',
+                  'web_inquiry_ref',
+                }
+              : table == 'devices'
+              ? <String>{'web_intake_json'}
+              : table == 'order_status_history'
+              ? <String>{'cancellation_log'}
+              : table == 'stock_items'
+              ? _inventoryColumns.keys.toSet()
+              : table == 'stock_movements'
+              ? _orderPartColumns.keys.toSet()
+              : table == 'budget_items'
+              ? <String>{'stock_item_id'}
+              : <String>{};
           if (!missing.every(allowedMissing.contains) ||
               !source.keys.every(fields.contains)) {
             throw const FormatException(
@@ -204,7 +231,12 @@ Future<_BackupCounts> _mergeWorkshopBackup(
                 ));
           }
           if (table == 'stock_movements' && row['order_id'] != null) {
-            final order = await txn.query('work_orders', columns: ['code'], where: 'id = ?', whereArgs: [row['order_id']]);
+            final order = await txn.query(
+              'work_orders',
+              columns: ['code'],
+              where: 'id = ?',
+              whereArgs: [row['order_id']],
+            );
             row['order_code'] = order.single['code'];
           }
           if (table == 'order_photos') {
@@ -223,17 +255,35 @@ Future<_BackupCounts> _mergeWorkshopBackup(
               'Hay identificadores de respaldo inválidos.',
             );
           }
-          if (!backup.independentBudgetParts && table == 'budget_items' &&
-              row['stock_item_id'] != null && row['amount_cents'] == 0) {
-            final stock = await txn.query('stock_items', columns: ['name'],
-              where: 'id = ?', whereArgs: [row['stock_item_id']]);
-            if (stock.isNotEmpty && row['description'] == 'Repuesto: ${stock.single['name']}') {
+          if (!backup.independentBudgetParts &&
+              table == 'budget_items' &&
+              row['stock_item_id'] != null &&
+              row['amount_cents'] == 0) {
+            final stock = await txn.query(
+              'stock_items',
+              columns: ['name'],
+              where: 'id = ?',
+              whereArgs: [row['stock_item_id']],
+            );
+            if (stock.isNotEmpty &&
+                row['description'] == 'Repuesto: ${stock.single['name']}') {
               continue;
             }
           }
-          final candidates = table == 'budget_items' && row['stock_item_id'] != null
-              ? await txn.query(table, where: 'budget_id = ? AND stock_item_id = ?', whereArgs: [row['budget_id'], row['stock_item_id']], limit: 1)
-              : await txn.query(table, where: '$key = ?', whereArgs: [stableId], limit: 1);
+          final candidates =
+              table == 'budget_items' && row['stock_item_id'] != null
+              ? await txn.query(
+                  table,
+                  where: 'budget_id = ? AND stock_item_id = ?',
+                  whereArgs: [row['budget_id'], row['stock_item_id']],
+                  limit: 1,
+                )
+              : await txn.query(
+                  table,
+                  where: '$key = ?',
+                  whereArgs: [stableId],
+                  limit: 1,
+                );
           final current = candidates.isEmpty ? null : candidates.single;
           if (current != null) {
             final id = current[primary] as int;
@@ -243,8 +293,39 @@ Future<_BackupCounts> _mergeWorkshopBackup(
               );
             }
             row[primary] = id;
-            if (table == 'budget_items' && row['stock_item_id'] != null) row['backup_id'] = current['backup_id'];
-            if (table == 'work_orders') row['code'] = current['code'];
+            if (table == 'budget_items' && row['stock_item_id'] != null) {
+              row['backup_id'] = current['backup_id'];
+            }
+            if (table == 'devices') {
+              final merged = <Object?, Map<String, Object?>>{};
+              for (final entry in [
+                ...WebIntake.snapshots(current['web_intake_json']),
+                ...WebIntake.snapshots(row['web_intake_json']),
+              ]) {
+                final ref = entry['referencia'];
+                if (merged.containsKey(ref) &&
+                    jsonEncode(merged[ref]) != jsonEncode(entry)) {
+                  throw const FormatException(
+                    'Conflicto de consulta web en respaldo.',
+                  );
+                }
+                merged[ref] = entry;
+              }
+              if (merged.isNotEmpty) {
+                row['web_intake_json'] = jsonEncode(merged.values.toList());
+              }
+            }
+            if (table == 'work_orders') {
+              row['code'] = current['code'];
+              final oldRef = current['web_inquiry_ref'];
+              final newRef = row['web_inquiry_ref'];
+              if (oldRef != null && newRef != null && oldRef != newRef) {
+                throw const FormatException(
+                  'Conflicto de origen web en orden.',
+                );
+              }
+              if (oldRef != null) row['web_inquiry_ref'] = oldRef;
+            }
             if (table == 'stock_items') row['quantity'] = current['quantity'];
             if (row.entries.any(
               (field) => !_sameBackupValue(field.value, current[field.key]),
@@ -268,8 +349,13 @@ Future<_BackupCounts> _mergeWorkshopBackup(
                 throw const FormatException('Hay un código de orden inválido.');
               }
               final code = V370OrderCode.format(number);
-              final collision = await txn.query(table, columns: ['id'],
-                where: 'code = ?', whereArgs: [code], limit: 1);
+              final collision = await txn.query(
+                table,
+                columns: ['id'],
+                where: 'code = ?',
+                whereArgs: [code],
+                limit: 1,
+              );
               // A deleted local reference is not available for another order.
               // A clean restore preserves incoming codes; a merge remaps conflicts.
               row['code'] = number <= localLastOrder || collision.isNotEmpty
@@ -289,6 +375,13 @@ Future<_BackupCounts> _mergeWorkshopBackup(
         kept += existingCount - matched.length;
       }
 
+      await WebIntake.validateReferences(txn);
+      await V370TrackingBackup.restore(
+        txn,
+        backup.publicTracking,
+        mapped['work_orders']!,
+      );
+
       // Prevent an imported paid marker from referencing a different order.
       for (final id in touchedOrders) {
         final invalid = await txn.rawQuery(
@@ -307,7 +400,9 @@ Future<_BackupCounts> _mergeWorkshopBackup(
         GROUP BY order_id, stock_item_id, unit_cost_cents HAVING SUM(delta) > 0
       ''');
       if (invalidParts.isNotEmpty) {
-        throw const FormatException('La copia contiene devoluciones superiores a los repuestos registrados.');
+        throw const FormatException(
+          'La copia contiene devoluciones superiores a los repuestos registrados.',
+        );
       }
       for (final id in touchedStock) {
         final balance = Sqflite.firstIntValue(
@@ -369,6 +464,20 @@ Future<_BackupCounts> _mergeWorkshopBackup(
   }
 }
 
+@visibleForTesting
+Future<Uint8List> exportWorkshopBackupForTesting(Database db) =>
+    _exportWorkshopBackup(database: db);
+
+@visibleForTesting
+Future<void> importWorkshopBackupForTesting(
+  Database db,
+  Uint8List bytes,
+) async {
+  final backup = _WorkshopBackup.read(bytes);
+  final preview = await _mergeWorkshopBackup(backup, database: db);
+  await _mergeWorkshopBackup(backup, confirmed: preview, database: db);
+}
+
 bool _sameBackupValue(Object? a, Object? b) {
   if (a is Uint8List && b is Uint8List) {
     if (a.length != b.length) return false;
@@ -397,7 +506,9 @@ class WorkshopBackupPage extends StatelessWidget {
         for (final create in [true, false])
           Card(
             child: ListTile(
-              leading: V370Icon(create ? Icons.note_add_outlined : Icons.restore),
+              leading: V370Icon(
+                create ? Icons.note_add_outlined : Icons.restore,
+              ),
               title: V370Text(create ? 'Crear copia' : 'Importar copia'),
               trailing: const V370Icon(Icons.chevron_right),
               onTap: () => Navigator.of(context).push<void>(
@@ -511,6 +622,9 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
         children: [
           if (widget.create) ...[
             const V370Text('Datos del taller y archivos adjuntos'),
+            const Text(
+              'Incluye códigos privados de seguimiento. Guardá la copia en un lugar seguro.',
+            ),
             const SizedBox(height: 16),
             FilledButton(
               onPressed: _busy ? null : _save,
@@ -531,6 +645,12 @@ class _WorkshopBackupActionState extends State<_WorkshopBackupAction> {
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 12),
               child: V370Text('Los registros con el mismo ID se actualizan.'),
+            ),
+            const Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: Text(
+                'El seguimiento de las órdenes importadas queda bloqueado hasta su revisión. Las copias antiguas no recuperan códigos que no contienen.',
+              ),
             ),
             Wrap(
               spacing: 12,
@@ -677,7 +797,7 @@ class _TrackingPageState extends State<_TrackingPage> {
             child: TextFormField(
               initialValue: current,
               keyboardType: TextInputType.url,
-              decoration:  InputDecoration(
+              decoration: InputDecoration(
                 labelText: v370UiNullable('Enlace de Google Sheets'),
                 border: OutlineInputBorder(),
               ),

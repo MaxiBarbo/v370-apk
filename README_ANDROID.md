@@ -22,6 +22,18 @@ ADB="$(cygpath -u "$LOCALAPPDATA")/Android/sdk/platform-tools/adb.exe"
 read -rp 'IP y puerto de vinculación: ' VINCULACION
 "$ADB" pair "$VINCULACION"
 
+```bash
+c(
+set -euo pipefail
+
+ADB="$(cygpath -u "$LOCALAPPDATA")/Android/sdk/platform-tools/adb.exe"
+
+read -rp "IP y puerto de vinculacion: " VINCULACION
+
+"$ADB" pair "$VINCULACION"
+)
+```
+
 ### Ver emuladores disponibles
 
 ```bash

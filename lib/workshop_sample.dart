@@ -30,6 +30,16 @@ import 'v370_customer_uid.dart';
 import 'v370_order_code.dart';
 import 'v370_order_label.dart';
 import 'v370_order_qr.dart';
+import 'v370_web_inquiry_store.dart';
+import 'v370_public_tracking.dart';
+import 'v370_public_tracking_panel.dart';
+import 'v370_tracking_short_code.dart';
+import 'v370_public_tracking_outbox.dart';
+import 'v370_public_tracking_backup.dart';
+import 'v370_tracking_profile.dart';
+import 'v370_public_tracking_sync.dart';
+import 'v370_web_customer_link.dart';
+import 'v370_web_intake.dart';
 import 'orden_soc.dart';
 import 'velo_azul.dart' show v370UiColor;
 
@@ -105,10 +115,16 @@ Future<Database> openWorkshopAuditDatabase() async {
   return _openWorkshop(databasePath: '$directory/v370_aud002_test.db');
 }
 
+Future<WebInquiryStore> openWorkshopWebInquiryStore() async =>
+    WebInquiryStore(await _openWorkshop());
+
+Future<V370TrackingOutbox> openWorkshopTrackingOutbox() async =>
+    V370TrackingOutbox(await _openWorkshop());
+
 Future<Database> _openWorkshop({String? databasePath}) async {
   return openDatabase(
     databasePath ?? '${await getDatabasesPath()}/v370_workshop.db',
-    version: 33,
+    version: 40,
     onUpgrade: (db, oldVersion, newVersion) async {
       if (oldVersion < 19) {
         await _createDeviceFrp(db);
@@ -156,6 +172,15 @@ Future<Database> _openWorkshop({String? databasePath}) async {
       if (oldVersion < 31) await _removeLegacyZeroPartConcepts(db);
       if (oldVersion < 32) await _addPickupMinutes(db);
       if (oldVersion < 33) await _migrateOrderCodes(db);
+      if (oldVersion < 34) await WebInquiryStore.create(db);
+      if (oldVersion < 35) await WebInquiryCustomerLink.migrate(db);
+      if (oldVersion < 36) await WebInquiryStore.migrateLocalActions(db);
+      if (oldVersion < 37) await V370PublicTracking.migrate(db);
+      if (oldVersion < 38) await V370TrackingOutbox.migrate(db);
+      if (oldVersion < 39) {
+        await V370ProfileOutbox.migrate(db);
+      }
+      if (oldVersion < 40) await WebIntake.migrate(db);
     },
     onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
     onCreate: (db, version) async {
@@ -212,6 +237,12 @@ Future<Database> _openWorkshop({String? databasePath}) async {
       await _addOrderTracking(db);
       await _addCancellationHistory(db);
       await _addPlanning(db);
+      await WebInquiryStore.create(db);
+      await WebInquiryCustomerLink.migrate(db);
+      await V370PublicTracking.migrate(db);
+      await V370TrackingOutbox.migrate(db);
+      await V370ProfileOutbox.migrate(db);
+      await WebIntake.migrate(db);
     },
   );
 }
@@ -356,16 +387,20 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
       final opened = await openWorkshopOrderDetails(context, code);
       if (!mounted) return;
       if (!opened) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: V370Text('No se encontró la orden en este dispositivo.'),
-        ));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: V370Text('No se encontró la orden en este dispositivo.'),
+          ),
+        );
       }
       setState(() => _orders = _loadRows());
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: V370Text('No se pudo consultar la orden. Reintentá.'),
-        ));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: V370Text('No se pudo consultar la orden. Reintentá.'),
+          ),
+        );
       }
     } finally {
       _qrOpen = false;
@@ -380,10 +415,11 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(builder: (_) => _CustomerDetails(customer: customer)),
     );
-    if (mounted)
+    if (mounted) {
       setState(() {
         _orders = _loadRows();
       });
+    }
   }
 
   Future<void> _addCustomer() async {
@@ -503,8 +539,11 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                 ? [row['customer'], row['customer_phone']]
                 : [row['code'], row['customer'], row['model']];
             final normalizedSearch = V370OrderCode.normalize(_searchText);
-            if (!isCustomers && normalizedSearch != null &&
-                row['code'] == normalizedSearch) return true;
+            if (!isCustomers &&
+                normalizedSearch != null &&
+                row['code'] == normalizedSearch) {
+              return true;
+            }
             return fields.any(
               (value) =>
                   value?.toString().toLowerCase().contains(_searchText) ??
@@ -562,26 +601,26 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                       children: [
                         Expanded(
                           child: TextField(
-                              controller: _searchController,
-                              decoration: InputDecoration(
-                                hintText: v370UiNullable(
-                                  'Buscar orden, cliente o equipo',
-                                ),
-                                prefixIcon: V370Icon(Icons.search, color: cyan),
-                                filled: true,
-                                fillColor: panel,
-                                isDense: true,
-                                contentPadding: const EdgeInsets.symmetric(
-                                  vertical: 12,
-                                ),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
+                            controller: _searchController,
+                            decoration: InputDecoration(
+                              hintText: v370UiNullable(
+                                'Buscar orden, cliente o equipo',
                               ),
-                              onChanged: (value) => setState(
-                                () => _searchText = value.trim().toLowerCase(),
+                              prefixIcon: V370Icon(Icons.search, color: cyan),
+                              filled: true,
+                              fillColor: panel,
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                vertical: 12,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
                               ),
                             ),
+                            onChanged: (value) => setState(
+                              () => _searchText = value.trim().toLowerCase(),
+                            ),
+                          ),
                         ),
                         const SizedBox(width: 8),
                         DecoratedBox(
@@ -1011,10 +1050,11 @@ class _WorkshopRecordsState extends State<_WorkshopRecords> {
                                   _DeleteTarget.customer,
                                   order['customer_id']!,
                                   onDeleted: () {
-                                    if (mounted)
+                                    if (mounted) {
                                       setState(() {
                                         _orders = _loadRows();
                                       });
+                                    }
                                   },
                                 ),
                               )
@@ -1410,6 +1450,16 @@ class _OrderDetailsState extends State<_OrderDetails> {
   late var _finance = _loadFinance();
 
   String get _code => widget.order['code'] as String;
+
+  Future<String?> _loadPublicTrackingCode() async {
+    final db = await _openWorkshop();
+    final rows = await db.rawQuery(
+      'SELECT t.public_code FROM order_public_tracking t '
+      'JOIN work_orders o ON o.id = t.order_id WHERE o.code = ?',
+      [_code],
+    );
+    return rows.isEmpty ? null : rows.single['public_code'] as String;
+  }
 
   Future<_OrderFinance> _loadFinance() async {
     final db = await _openWorkshop();
@@ -1833,10 +1883,11 @@ class _OrderDetailsState extends State<_OrderDetails> {
                           builder: (_) => _BudgetEditor(code: _code),
                         ),
                       );
-                      if (mounted)
+                      if (mounted) {
                         setState(() {
                           _finance = _loadFinance();
                         });
+                      }
                     },
             ),
             if (agreed != null && quoted != null && agreed != quoted)
@@ -2276,10 +2327,11 @@ class _OrderDetailsState extends State<_OrderDetails> {
                 _CancellationInfoCard(
                   code: _code,
                   onChanged: () {
-                    if (mounted)
+                    if (mounted) {
                       setState(
                         () => _detailHistory = _readStatusHistory(_code),
                       );
+                    }
                   },
                 ),
               if (_detailTab == 1)
@@ -2352,7 +2404,7 @@ class _OrderDetailsState extends State<_OrderDetails> {
                                 ),
                               ),
                               Text(
-                                '${order['received_at'] is int ? _planningDisplayDate(order['received_at'] as int) : 'Sin registrar'}',
+                                order['received_at'] is int ? _planningDisplayDate(order['received_at'] as int) : 'Sin registrar',
                                 style: TextStyle(
                                   fontSize: 12,
                                   color: v370UiColor(context, Colors.white),
@@ -2431,6 +2483,17 @@ class _OrderDetailsState extends State<_OrderDetails> {
                                 subtitle: Text(order['model'] as String),
                                 trailing: const V370Icon(Icons.chevron_right),
                                 onTap: _saving ? null : _openOrderDevice,
+                              ),
+                            ],
+                          ),
+                          _orderAccordion(
+                            title: 'Seguimiento web',
+                            icon: Icons.language,
+                            children: [
+                              V370PublicTrackingPanel(
+                                key: ValueKey('tracking_$_code'),
+                                loadCode: _loadPublicTrackingCode,
+                                loadShortCode: V370TrackingShortCode.load,
                               ),
                             ],
                           ),
@@ -2521,8 +2584,8 @@ class _OrderDetailsState extends State<_OrderDetails> {
     final days = duration.inDays;
     final hours = duration.inHours.remainder(24);
     final minutes = duration.inMinutes.remainder(60);
-    if (days > 0) return '${days} d ${hours} h';
-    if (duration.inHours > 0) return '${duration.inHours} h ${minutes} min';
+    if (days > 0) return '$days d $hours h';
+    if (duration.inHours > 0) return '${duration.inHours} h $minutes min';
     return '${duration.inMinutes} min';
   }
 
@@ -2738,6 +2801,7 @@ Future<void> _saveOrderStatus(
     });
   });
   v370SyncWorkshopReminders();
+  unawaited(V370PublicTrackingSync.instance.refresh());
 }
 
 Future<List<Map<String, Object?>>> _readStatusHistory(String code) async {
@@ -3179,7 +3243,7 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
               ) ==
               digits,
         )) {
-          if (mounted)
+          if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: V370Text(
@@ -3187,6 +3251,7 @@ class _CustomerPhoneTileState extends State<_CustomerPhoneTile> {
                 ),
               ),
             );
+          }
           return;
         }
       }
@@ -3529,6 +3594,390 @@ Future<List<Map<String, Object?>>> _readCustomers() async {
   ''');
 }
 
+Future<int?> createWorkshopCustomerFromWeb(
+  BuildContext context,
+  Map<String, Object?> inquiry,
+) async {
+  final db = await _openWorkshop();
+  final clients = await db.query('customers');
+  final devices = await db.query('devices');
+  if (!context.mounted) return null;
+  final english = Localizations.localeOf(context).languageCode == 'en';
+  String tr(String es, String en) => english ? en : es;
+  final linked = inquiry['cliente_id'] as int?;
+  final matches = linked == null
+      ? WebIntake.matching(clients, inquiry)
+      : clients.where((c) => c['id'] == linked).toList();
+  final ref = inquiry['referencia'];
+  final imported = devices
+      .where(
+        (d) =>
+            WebIntake.snapshots(d['web_intake_json'])
+                .any((s) => s['referencia'] == ref),
+      )
+      .toList();
+  if (imported.length > 1) throw StateError('Conflicting source reference');
+  int? customerId = imported.firstOrNull?['customer_id'] as int? ?? linked;
+  int? deviceId = imported.firstOrNull?['id'] as int?;
+  bool deviceChoiceMade = imported.isNotEmpty;
+  var brand = WebIntake.text(
+    imported.firstOrNull?['brand'] ?? inquiry['marca'],
+  );
+  var model = WebIntake.text(
+    imported.firstOrNull?['model'] ?? inquiry['modelo'],
+  );
+  final form = GlobalKey<FormState>();
+  final choice = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (context, update) {
+        final candidates = devices
+            .where(
+              (d) =>
+                  d['customer_id'] == customerId &&
+                  WebIntake.text(d['brand']).toLowerCase() ==
+                      brand.toLowerCase() &&
+                  WebIntake.text(d['model']).toLowerCase() ==
+                      model.toLowerCase(),
+            )
+            .toList();
+        final alreadyImported = imported.isNotEmpty;
+        final customers = alreadyImported
+            ? clients.where((c) => c['id'] == customerId).toList()
+            : matches;
+        return AlertDialog(
+          scrollable: true,
+          title: Text(tr('Convertir consulta web', 'Convert web inquiry')),
+          content: Form(
+            key: form,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  WebIntake.text(inquiry['nombre']),
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                Text(WebIntake.text(inquiry['telefono'])),
+                Text(WebIntake.text(inquiry['correo'])),
+                const SizedBox(height: 12),
+                if (customers.isNotEmpty) ...[
+                  Text(
+                    tr(
+                      'Confirmá la ficha existente. Los contactos distintos se conservan en la consulta; no se sobrescriben.',
+                      'Confirm the existing record. Different contacts remain in the inquiry; they are not overwritten.',
+                    ),
+                  ),
+                  DropdownButtonFormField<int>(
+                    initialValue: customerId,
+                    isExpanded: true,
+                    items: [
+                      for (final c in customers)
+                        DropdownMenuItem(
+                          value: c['id'] as int,
+                          child: Text(
+                            '${c['name']} · ${c['phone'] ?? ''}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: linked != null || alreadyImported
+                        ? null
+                        : (v) => update(() {
+                            customerId = v;
+                            deviceId = null;
+                            deviceChoiceMade = false;
+                          }),
+                    validator: (v) => v == null
+                        ? tr('Elegí el cliente', 'Choose customer')
+                        : null,
+                  ),
+                ] else
+                  Text(
+                    tr(
+                      'Se creará un cliente nuevo.',
+                      'A new customer will be registered.',
+                    ),
+                  ),
+                TextFormField(
+                  initialValue: brand,
+                  enabled: !alreadyImported,
+                  decoration: InputDecoration(labelText: tr('Marca', 'Brand')),
+                  onChanged: (v) => update(() {
+                    brand = v.trim();
+                    deviceId = null;
+                    deviceChoiceMade = false;
+                  }),
+                  validator: (v) => WebIntake.text(v).isEmpty
+                      ? tr('Completá la marca', 'Enter brand')
+                      : null,
+                ),
+                if (inquiry['modelo_desconocido'] == true && !alreadyImported)
+                  Text(
+                    tr(
+                      'Modelo no informado: completalo o escribí Desconocido.',
+                      'Model not provided: enter it or write Unknown.',
+                    ),
+                  ),
+                TextFormField(
+                  initialValue: model,
+                  enabled: !alreadyImported,
+                  decoration: InputDecoration(labelText: tr('Modelo', 'Model')),
+                  onChanged: (v) => update(() {
+                    model = v.trim();
+                    deviceId = null;
+                    deviceChoiceMade = false;
+                  }),
+                  validator: (v) => WebIntake.text(v).isEmpty
+                      ? tr('Completá el modelo', 'Enter model')
+                      : null,
+                ),
+                if (candidates.isNotEmpty && !alreadyImported) ...[
+                  Text(
+                    tr(
+                      'Verificá si es el mismo equipo físico.',
+                      'Check whether this is the same physical device.',
+                    ),
+                  ),
+                  DropdownButtonFormField<int>(
+                    key: ValueKey('$customerId/$brand/$model'),
+                    initialValue: deviceChoiceMade ? (deviceId ?? 0) : null,
+                    isExpanded: true,
+                    items: [
+                      DropdownMenuItem(
+                        value: 0,
+                        child: Text(
+                          tr(
+                            'Registrar otro equipo',
+                            'Register another device',
+                          ),
+                        ),
+                      ),
+                      for (final d in candidates)
+                        DropdownMenuItem(
+                          value: d['id'] as int,
+                          child: Text(
+                            '${_deviceLabel(d)} · #${d['id']} ${d['device_identifier'] ?? ''}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) => update(() {
+                      deviceId = v == 0 ? null : v;
+                      deviceChoiceMade = v != null;
+                    }),
+                    validator: (v) => v == null
+                        ? tr(
+                            'Elegí el equipo o registrá otro',
+                            'Choose a device or register another',
+                          )
+                        : null,
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Text(
+                  tr('Falla declarada', 'Reported issue'),
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                Text(WebIntake.issue(inquiry)),
+                const SizedBox(height: 8),
+                Text(
+                  tr(
+                    'La orden solo se crea al confirmar el ingreso físico.',
+                    'The order is created only when physical intake is confirmed.',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(tr('Cancelar', 'Cancel')),
+            ),
+            OutlinedButton(
+              onPressed: () {
+                if (form.currentState!.validate()) {
+                  Navigator.pop(dialogContext, false);
+                }
+              },
+              child: Text(
+                tr(
+                  'Registrar cliente y equipo',
+                  'Register customer and device',
+                ),
+              ),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (form.currentState!.validate()) {
+                  Navigator.pop(dialogContext, true);
+                }
+              },
+              child: Text(
+                tr('Registrar y preparar orden', 'Register and prepare order'),
+              ),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+  if (choice == null || !context.mounted) return null;
+  final device = await WebIntake(db).convert(
+    inquiry['server_id'] as int,
+    customerId: customerId,
+    deviceId: deviceId,
+    brand: brand,
+    model: model,
+  );
+  if (choice && context.mounted) {
+    try {
+      final pending = await WebIntake(db).pending(device);
+      final source = pending.where((s) => s['referencia'] == ref).firstOrNull;
+      if (!context.mounted) return device['customer_id'] as int;
+      if (source == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              tr(
+                'Esta consulta ya tiene una orden.',
+                'This inquiry already has an order.',
+              ),
+            ),
+          ),
+        );
+      } else {
+        await _createIntakeOrder(context, device, source: source);
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              tr(
+                'Cliente y equipo guardados. No se pudo crear la orden.',
+                'Customer and device saved. Could not create order.',
+              ),
+            ),
+          ),
+        );
+      }
+    }
+  }
+  return device['customer_id'] as int;
+}
+
+Future<String?> _createIntakeOrder(
+  BuildContext context,
+  Map<String, Object?> device, {
+  Map<String, Object?>? source,
+}) async {
+  final reception = await showDialog<_ReceptionData>(
+    context: context,
+    builder: (_) => _ReceptionDialog(
+      deviceLabel: _deviceLabel(device),
+      initialIssue: WebIntake.text(source?['falla']),
+    ),
+  );
+  if (!context.mounted || reception == null) return null;
+  final db = await _openWorkshop();
+  final code = await _persistIntakeOrder(db, device, reception, source: source);
+  unawaited(V370PublicTrackingSync.instance.refresh());
+  if (context.mounted) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: V370Text('Orden $code creada.')));
+  }
+  return code;
+}
+
+Future<String> _persistIntakeOrder(
+  Database db,
+  Map<String, Object?> device,
+  _ReceptionData reception, {
+  Map<String, Object?>? source,
+}) async {
+  if (reception.issue.trim().isEmpty) throw StateError('Missing issue');
+  return db.transaction((txn) async {
+    final reference = source?['referencia'];
+    if (source != null && (reference is! String || reference.isEmpty)) {
+      throw StateError('Invalid inquiry reference');
+    }
+    if (reference != null) {
+      final rows = await txn.query(
+        'devices',
+        where: 'id=?',
+        whereArgs: [device['id']],
+      );
+      if (rows.length != 1 ||
+          !WebIntake.snapshots(rows.single['web_intake_json'])
+              .any((s) => s['referencia'] == reference)) {
+        throw StateError('Missing inquiry reference');
+      }
+      if ((await txn.query(
+        'work_orders',
+        where: 'web_inquiry_ref=?',
+        whereArgs: [reference],
+        limit: 1,
+      )).isNotEmpty) {
+        throw StateError('Order already created');
+      }
+    }
+    final id = await _reserveOrderNumber(txn);
+    final code = V370OrderCode.format(id);
+    await txn.insert('work_orders', {
+      'id': id,
+      'device_id': device['id'],
+      'code': code,
+      'issue': reception.issue,
+      'received_accessories': reception.accessories,
+      'intake_notes': reception.notes,
+      'received_at': DateTime.now().millisecondsSinceEpoch,
+      'status': reception.status,
+      'web_inquiry_ref': ?reference,
+    });
+    await V370PublicTracking.ensureForOrder(txn, id);
+    return code;
+  });
+}
+
+@visibleForTesting
+Future<String> createWorkshopOrderFromWebForTesting(
+  Database db,
+  Map<String, Object?> device,
+  Map<String, Object?> source,
+  String issue,
+) => _persistIntakeOrder(db, device, (
+  issue: issue,
+  accessories: null,
+  notes: null,
+  status: 'Pendiente',
+), source: source);
+
+Future<bool> openWorkshopWebCustomer(BuildContext context, int id) async {
+  final db = await _openWorkshop();
+  final rows = await db.query(
+    'customers',
+    columns: ['id', 'name', 'phone'],
+    where: 'id = ?',
+    whereArgs: [id],
+  );
+  if (rows.isEmpty || !context.mounted) return false;
+  final row = rows.single;
+  await Navigator.of(context).push<void>(
+    MaterialPageRoute<void>(
+      builder: (_) => _CustomerDetails(
+        customer: {
+          'customer_id': row['id'],
+          'customer': row['name'],
+          'customer_phone': row['phone'],
+        },
+      ),
+    ),
+  );
+  return true;
+}
+
 class _NewCustomerDialog extends StatefulWidget {
   const _NewCustomerDialog();
 
@@ -3837,35 +4286,40 @@ extension on _CustomerDetailsState {
   Future<void> _addDevice() => _saveDevice();
 
   Future<void> _addOrder(Map<String, Object?> device) async {
-    final reception = await showDialog<_ReceptionData>(
-      context: context,
-      builder: (_) => _ReceptionDialog(deviceLabel: _deviceLabel(device)),
-    );
-    if (!mounted || reception == null) return;
-
     try {
-      final db = await _openWorkshop();
-      final code = await db.transaction((txn) async {
-        final id = await _reserveOrderNumber(txn);
-        final code = V370OrderCode.format(id);
-
-        await txn.insert('work_orders', {
-          'id': id,
-          'device_id': device['id'],
-          'code': code,
-          'issue': reception.issue,
-          'received_accessories': reception.accessories,
-          'intake_notes': reception.notes,
-          'received_at': DateTime.now().millisecondsSinceEpoch,
-          'status': reception.status,
-        });
-        return code;
-      });
-
+      final pending = await WebIntake(await _openWorkshop()).pending(device);
       if (!mounted) return;
-      _reload();
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: V370Text('Orden $code creada.')));
+      Map<String, Object?>? source;
+      if (pending.isNotEmpty) {
+        final selected = await showDialog<int>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const V370Text('Falla declarada'),
+            scrollable: true,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < pending.length; i++)
+                  ListTile(
+                    title: Text(WebIntake.text(pending[i]['falla'])),
+                    subtitle: Text(
+                      WebIntake.text(pending[i]['fecha_recepcion']),
+                    ),
+                    onTap: () => Navigator.pop(dialogContext, i),
+                  ),
+                ListTile(
+                  title: const Text('Nueva falla / New issue'),
+                  onTap: () => Navigator.pop(dialogContext, -1),
+                ),
+              ],
+            ),
+          ),
+        );
+        if (!mounted || selected == null) return;
+        if (selected >= 0) source = pending[selected];
+      }
+      final code = await _createIntakeOrder(context, device, source: source);
+      if (mounted && code != null) _reload();
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -4127,8 +4581,12 @@ Future<void> _migrateOrderCodes(DatabaseExecutor db) async {
     highWater = math.max(highWater, math.max(id, number));
   }
   for (final entry in planned.entries) {
-    await db.update('work_orders', {'code': entry.value},
-      where: 'id = ?', whereArgs: [entry.key]);
+    await db.update(
+      'work_orders',
+      {'code': entry.value},
+      where: 'id = ?',
+      whereArgs: [entry.key],
+    );
   }
   await db.execute('''
     UPDATE stock_movements SET order_code = (
@@ -4136,19 +4594,25 @@ Future<void> _migrateOrderCodes(DatabaseExecutor db) async {
     ) WHERE order_id IS NOT NULL
   ''');
   // Deleted orders may still be referenced in the stock movement history.
-  final detached = await db.query('stock_movements',
+  final detached = await db.query(
+    'stock_movements',
     columns: ['id', 'order_code'],
-    where: 'order_id IS NULL AND order_code IS NOT NULL');
+    where: 'order_id IS NULL AND order_code IS NOT NULL',
+  );
   for (final row in detached) {
     final number = V370OrderCode.parse(row['order_code'] as String);
     if (number == null) continue; // Preserve unknown historical references.
     highWater = math.max(highWater, number);
-    await db.update('stock_movements',
+    await db.update(
+      'stock_movements',
       {'order_code': V370OrderCode.format(number)},
-      where: 'id = ?', whereArgs: [row['id']]);
+      where: 'id = ?',
+      whereArgs: [row['id']],
+    );
   }
-  await db.update('order_sequence', {'last_number': highWater},
-    where: 'id = 1');
+  await db.update('order_sequence', {
+    'last_number': highWater,
+  }, where: 'id = 1');
 }
 
 Future<int> _reserveOrderNumber(Transaction txn) async {
@@ -4489,10 +4953,11 @@ class _BudgetDetailsState extends State<_BudgetDetails> {
       await Navigator.of(context).push<void>(
         MaterialPageRoute(builder: (_) => _OrderDetails(order: order)),
       );
-      if (mounted)
+      if (mounted) {
         setState(() {
           _items = _loadItems();
         });
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -4726,10 +5191,11 @@ class _CatalogPageState extends State<_CatalogPage> {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(builder: (_) => _StockMovementsPage(item: item)),
     );
-    if (mounted)
+    if (mounted) {
       setState(() {
         _rows = _load();
       });
+    }
   }
 
   Future<void> _editStockItem([Map<String, Object?>? item]) async {
@@ -4738,10 +5204,11 @@ class _CatalogPageState extends State<_CatalogPage> {
       barrierDismissible: false,
       builder: (_) => _StockItemEditor(item: item),
     );
-    if (mounted && saved == true)
+    if (mounted && saved == true) {
       setState(() {
         _rows = _load();
       });
+    }
   }
 
   Future<void> _editSupplier([Map<String, Object?>? supplier]) async {
@@ -4754,10 +5221,11 @@ class _CatalogPageState extends State<_CatalogPage> {
       ),
     );
 
-    if (mounted && saved == true)
+    if (mounted && saved == true) {
       setState(() {
         _rows = _load();
       });
+    }
   }
 
   Widget _supplierAccentCard(Widget child, Color accent) {
@@ -4934,10 +5402,11 @@ class _CatalogPageState extends State<_CatalogPage> {
         ),
       ),
     );
-    if (mounted)
+    if (mounted) {
       setState(() {
         _rows = _load();
       });
+    }
   }
 
   @override
@@ -5030,10 +5499,11 @@ class _CatalogPageState extends State<_CatalogPage> {
                     ),
                   ),
                 );
-                if (mounted)
+                if (mounted) {
                   setState(() {
                     _rows = _load();
                   });
+                }
               },
             );
           }
@@ -5265,10 +5735,11 @@ class _OrderPhotosState extends State<_OrderPhotos> {
     setState(() => _busy = true);
     try {
       await action();
-      if (mounted)
+      if (mounted) {
         setState(() {
           _photos = _load();
         });
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -5578,7 +6049,7 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
           whereArgs: [widget.customerId, value.toLowerCase()],
         );
         if (others.isNotEmpty) {
-          if (mounted)
+          if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: V370Text(
@@ -5586,6 +6057,7 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
                 ),
               ),
             );
+          }
           return;
         }
       }
@@ -5596,10 +6068,11 @@ class _CustomerEmailTileState extends State<_CustomerEmailTile> {
         whereArgs: [widget.customerId],
       );
       if (updated != 1) throw StateError('Cliente no encontrado.');
-      if (mounted)
+      if (mounted) {
         setState(() {
           _email = Future.value(value);
         });
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -5714,10 +6187,11 @@ class _CustomerAddressTileState extends State<_CustomerAddressTile> {
         whereArgs: [widget.customerId],
       );
       if (updated != 1) throw StateError('Cliente no encontrado.');
-      if (mounted)
+      if (mounted) {
         setState(() {
           _address = Future.value(value);
         });
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -6737,9 +7211,10 @@ typedef _ReceptionData = ({
 });
 
 class _ReceptionDialog extends StatefulWidget {
-  const _ReceptionDialog({required this.deviceLabel});
+  const _ReceptionDialog({required this.deviceLabel, this.initialIssue = ''});
 
   final String deviceLabel;
+  final String initialIssue;
 
   @override
   State<_ReceptionDialog> createState() => _ReceptionDialogState();
@@ -6747,7 +7222,7 @@ class _ReceptionDialog extends StatefulWidget {
 
 class _ReceptionDialogState extends State<_ReceptionDialog> {
   final _form = GlobalKey<FormState>();
-  String _issue = '';
+  late String _issue = widget.initialIssue;
   String _accessories = '';
   String _notes = '';
   String _status = 'Pendiente';
@@ -6790,6 +7265,7 @@ class _ReceptionDialogState extends State<_ReceptionDialog> {
             ),
             const SizedBox(height: 12),
             TextFormField(
+              initialValue: _issue,
               decoration: InputDecoration(
                 border: OutlineInputBorder(),
                 labelText: v370UiNullable('Falla declarada'),
@@ -9196,8 +9672,9 @@ class _WorkshopIndicatorsPageState extends State<WorkshopIndicatorsPage>
     if (name.contains('presupuesto')) return Icons.receipt_long_outlined;
     if (name.contains('stock') ||
         name.contains('unidad') ||
-        name.contains('artículo'))
+        name.contains('artículo')) {
       return Icons.inventory_2_outlined;
+    }
     if (name.contains('movimiento')) return Icons.swap_horiz_rounded;
     if (name.contains('cambio')) return Icons.sync_alt_rounded;
     if (name.contains('activ') || name.contains('reparaci')) {
